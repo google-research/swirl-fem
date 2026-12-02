@@ -12,19 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Performs p-refinement on first order meshes to form higher order meshes.
+"""Uniform ``p``-refinement from first-order to high-order tensor meshes.
 
-Defines the function `refine_premesh` which takes a `Premesh` (where each
-element is a deformed n-dimensional cube) and performs p-refinement. The
-resulting refined `Premesh` has a tensor-product structure and each element in
-the mesh has the same order of refinement. The type of the resulting higher
-order nodal distribution is described by a supplied `Nodes1D` object.
+Provides ``refine_premesh``, which maps a first-order ``Premesh`` of deformed
+``n``-dimensional hypercubes to an arbitrary-order tensor-product ``Premesh``
+whose 1D reference node distribution is specified by a ``Nodes1D`` instance,
+preserving coordinate dtypes, physical boundary groups, periodic facet links,
+and element partition assignments.
 """
 
-from collections.abc import MutableMapping
+from __future__ import annotations
+
+from collections.abc import Mapping, MutableMapping, Sequence
 
 import numpy as np
-
 from swirl_fem.common import facet_util
 from swirl_fem.common.facet_util import FacetDimType
 from swirl_fem.core.interpolation import BarycentricInterpolator
@@ -33,47 +34,41 @@ from swirl_fem.core.premesh import Premesh
 
 
 def refine_premesh(premesh: Premesh, gridpoints_1d: Nodes1D) -> Premesh:
-  """Returns a p-refined premesh with the specified `gridpoints_1d` per element.
+  """Performs uniform ``p``-refinement on a first-order ``Premesh``.
 
-  The refined elements have a tensor-product ordering of nodes with the nodes in
-  each dimension distributed according to the specified `gridpoints_1d`.
+  Generates tensor-product intra-element nodes distributed according to
+  ``gridpoints_1d`` in each reference coordinate direction, deduplicating shared
+  interface facets when ``gridpoints_1d.is_continuous()`` is ``True`` and
+  generating discontinuous per-element nodes otherwise.
 
   Args:
-    premesh: The premesh to be refined. Must have order 1.
-    gridpoints_1d: The distribution of nodes within each element along each
-      dimension.
+    premesh: First-order ``Premesh`` (``premesh.order == 1``) to refine.
+    gridpoints_1d: Target 1D reference node distribution along each element
+      axis.
 
   Returns:
-    The refined premesh.
+    Refined ``Premesh`` preserving ``premesh.node_coords.dtype``, physical
+    groups, periodic links (for continuous nodes), and partition assignments.
 
   Raises:
-    ValueError: If the premesh has order different from 1.
-    NotImplementedError: If the premesh has physical groups, or if the
-      gridpoints are discontinuous.
+    ValueError: If ``premesh.order != 1`` or if any physical group is empty.
   """
   if premesh.order != 1:
-    raise ValueError(f'Expecting mesh of order 1. Got {premesh.order}.')
+    raise ValueError(f'Expected mesh of order 1; got order {premesh.order}.')
 
   return _MeshRefiner(premesh=premesh, gridpoints_1d=gridpoints_1d).refine()
 
 
 class _MeshRefiner:
-  """A single-use class which refines a premesh.
-
-  Recall that a `Premesh` represents a mesh using numpy arrays, while
-  `premesh.finalize()` creates a `Mesh`, which can be placed on a Jax device
-  (possibly distributed). A `MeshRefiner` takes in a first order `Premesh` and
-  gridpoints_1d (a `Nodes1D` object), and provides a single function `refine()`
-  which creates a refined `Premesh` with the same number of elements and
-  nodal distribution specified in `gridpoints_1d`.
+  """Single-use helper that ``p``-refines a first-order ``Premesh``.
 
   Attributes:
-    premesh: The first order `Premesh` object to refine.
-    gridpoints_1d: The nodal type of the resulting refined mesh. Typically this
-      specifies a higher order Newton-Cotes, GLL or GL nodes.
-    interpolator: An interpolator object used for interpolating the node
-      coordinates from the first order mesh to the refined higher order mesh.
+    premesh: Source first-order ``Premesh``.
+    gridpoints_1d: Target 1D nodal distribution on ``[-1, 1]``.
+    interpolator: ``BarycentricInterpolator`` mapping first-order element vertex
+      coordinates to refined nodal coordinates.
   """
+
   premesh: Premesh
   gridpoints_1d: Nodes1D
   interpolator: BarycentricInterpolator
@@ -82,61 +77,69 @@ class _MeshRefiner:
       self,
       premesh: Premesh,
       gridpoints_1d: Nodes1D,
-  ):
+  ) -> None:
+    """Initializes the refiner for ``premesh`` and ``gridpoints_1d``."""
     self.premesh = premesh
     self.gridpoints_1d = gridpoints_1d
     self.interpolator = BarycentricInterpolator(
         ndim=premesh.ndim,
         gridpoints_1d=premesh.gridpoints_1d,
-        evalpoints_1d=gridpoints_1d)
-    # Intialize the mesh node coords to the primary nodes. Secondary nodes
-    # would be added on a call to refine(...).
-    if self.gridpoints_1d.is_continuous():
-      self._node_coords = list(premesh.node_coords)
-    else:
-      self._node_coords = []
+        evalpoints_1d=gridpoints_1d,
+    )
+    self._coord_dtype = premesh.node_coords.dtype
+    self._node_coords: list[np.ndarray] = (
+        list(premesh.node_coords) if self.gridpoints_1d.is_continuous() else []
+    )
 
-    # A mapping from used to deduplicate nodes. Maps the source element facets
-    # (represented as a sorted sequence of the facet node ids) to a pair:
-    # the first entry of the pair is the facets node ids again in the ordering
-    # that it first appeared in the mesh, and the second entry is the
-    # refined facet nodes in the same (corresponding) ordering.
+    # Maps canonical sorted vertex tuples of interior sub-facets to
+    # `(first_seen_vertex_tuple, refined_node_indices)` for deduplication.
     self._inner_facets_mapping: MutableMapping[
-        tuple[int, ...], tuple[tuple[int, ...], list[int]]] = {}
+        tuple[int, ...], tuple[tuple[int, ...], list[int]]
+    ] = {}
 
-    # Maps each dimension to the facet orderings mapping of facets of that
-    # dimension. Each ordering is a mapping from a permutation of the facet
-    # nodes of order 1, to the corresponding permutation of the facet nodes
-    # of the refinement order.
-    self._dim_to_orderings_mapping: MutableMapping[
-        int, MutableMapping[tuple[int, ...], list[int]]] = {}
-    for k in range(1, premesh.ndim):
-      self._dim_to_orderings_mapping[k] = facet_util.get_orderings_mapping(
-          ndim=k, num_points_1d=self.gridpoints_1d.num_points - 2)
+    # Maps sub-facet dimension `k` to orientation-to-permutation lookup table.
+    self._dim_to_orderings_mapping: dict[
+        int, Mapping[tuple[int, ...], np.ndarray]
+    ] = {}
+    if self.gridpoints_1d.is_continuous():
+      for k in range(1, premesh.ndim):
+        self._dim_to_orderings_mapping[k] = facet_util.get_orderings_mapping(
+            ndim=k, num_points_1d=self.gridpoints_1d.num_points - 2
+        )
 
-  def _num_target_points(self):
+  def _num_target_points(self) -> int:
+    """Returns the number of 1D nodes per refined element axis."""
     return self.gridpoints_1d.num_points
 
-  def _add_nodes(self, node_coords: list[np.ndarray]):
-    """Adds new nodes and returns the indices of the newly added nodes."""
-    node_indices = list(
-        range(len(self._node_coords),
-              len(self._node_coords) + len(node_coords)))
+  def _add_nodes(
+      self, node_coords: Sequence[np.ndarray] | np.ndarray
+  ) -> list[int]:
+    """Appends new node coordinates and returns their global node indices."""
+    start = len(self._node_coords)
     self._node_coords.extend(node_coords)
-    return node_indices
+    return list(range(start, len(self._node_coords)))
 
-  def _facet_shape(self, facet_type: tuple[FacetDimType]):
-    return tuple([self._num_target_points() - 2] *
-                 facet_type.count(FacetDimType.INNER))
+  def _facet_shape(
+      self, facet_type: tuple[FacetDimType, ...]
+  ) -> tuple[int, ...]:
+    """Returns the tensor-product interior node shape for ``facet_type``."""
+    return (self._num_target_points() - 2,) * facet_type.count(
+        FacetDimType.INNER
+    )
 
-  def _add_facets(self, facet_type: tuple[FacetDimType],
-                  facets: np.ndarray,
-                  target_elements_nd: np.ndarray):
-    """Adds the specified facet to the target element."""
-    slice_nd = facet_util.slice_from_facet_type(facet_type,
-                                                interior_nodes_only=True)
-    facets_nd = facets.reshape([len(target_elements_nd)] +
-                               list(self._facet_shape(facet_type)))
+  def _add_facets(
+      self,
+      facet_type: tuple[FacetDimType, ...],
+      facets: np.ndarray,
+      target_elements_nd: np.ndarray,
+  ) -> np.ndarray:
+    """Writes refined ``facets`` into ``target_elements_nd``."""
+    slice_nd = facet_util.slice_from_facet_type(
+        facet_type, interior_nodes_only=True
+    )
+    facets_nd = facets.reshape(
+        (len(target_elements_nd),) + self._facet_shape(facet_type)
+    )
     target_elements_nd[(slice(None), *slice_nd)] = facets_nd
     return target_elements_nd
 
@@ -146,104 +149,112 @@ class _MeshRefiner:
       ndim: int,
       target_node_coords: np.ndarray | None = None,
   ) -> np.ndarray:
-    """Refines the given `ndim`-dimensional facets."""
-    # There are 3^ndim subfacets of each facet. In the ith iteration, we refine
-    # the subfacets which are of the ith type in a single batch. If target node
-    # coords is not None, then the new nodes are also added to the global list
-    # of nodes.
+    """Refines a batch of ``ndim``-dimensional facets with deduplication."""
     num_facets = len(facets)
-    facets_nd = facets.reshape([num_facets] + [2] * ndim)
+    facets_nd = facets.reshape((num_facets,) + (2,) * ndim)
     target_facets_nd = np.full(
+        shape=(num_facets,) + (self._num_target_points(),) * ndim,
         fill_value=-1,
-        shape=[num_facets] + [self._num_target_points()] * ndim)
+        dtype=np.int32,
+    )
 
-    target_node_coords_nd = None
+    target_node_coords_nd: np.ndarray | None = None
     if target_node_coords is not None:
-      target_node_coords_nd = target_node_coords.reshape((
-          [num_facets] + [self._num_target_points()] * ndim + [ndim]))
+      target_node_coords_nd = target_node_coords.reshape(
+          (num_facets,) + (self._num_target_points(),) * ndim + (ndim,)
+      )
 
-    # Iterate through all 3^n facets of the elements.
     for facet_type in facet_util.get_facet_types(ndim):
       source_slice_nd = facet_util.slice_from_facet_type(
-          facet_type, interior_nodes_only=False)
+          facet_type, interior_nodes_only=False
+      )
       target_slice_nd = facet_util.slice_from_facet_type(
-          facet_type, interior_nodes_only=True)
+          facet_type, interior_nodes_only=True
+      )
       curr_facets = facets_nd[(slice(None), *source_slice_nd)]
 
-      # If we're at a 0D facet (a primary node), just add the node unchanged.
       facet_dim = facet_type.count(FacetDimType.INNER)
       if facet_dim == 0:
         target_facets_nd = self._add_facets(
-            facet_type, curr_facets, target_facets_nd)
+            facet_type, curr_facets, target_facets_nd
+        )
         continue
 
-      # Slice out the coordinates of the facet nodes from the precomputed
-      # array of node coordinates.
+      facet_node_coords: np.ndarray | None = None
       if target_node_coords_nd is not None:
-        facet_node_coords = (
-            target_node_coords_nd[(slice(None), *target_slice_nd, slice(None))])
-      else:
-        facet_node_coords = None
+        facet_node_coords = target_node_coords_nd[
+            (slice(None), *target_slice_nd, slice(None))
+        ]
 
-      # For full ndims there's no need for deduplication.
       if facet_dim == self.premesh.ndim and facet_node_coords is not None:
-        target_nodes = self._add_nodes(
-            list(facet_node_coords.reshape((-1, ndim))))
+        target_nodes = self._add_nodes(facet_node_coords.reshape((-1, ndim)))
         target_facets_nd = self._add_facets(
-            facet_type, np.array(target_nodes, dtype=np.int32),
-            target_facets_nd)
+            facet_type,
+            np.array(target_nodes, dtype=np.int32),
+            target_facets_nd,
+        )
         continue
 
-      # For 1 < facet_dim < mesh.ndim, we need to check for duplicates.
-      target_facets = []
-      facet_perms = []
+      target_facets_list: list[list[int]] = []
+      facet_perms: list[Sequence[int] | np.ndarray] = []
       for idx, facet in enumerate(curr_facets):
-        facet = facet.reshape(-1).tolist()
-        node_key = tuple(sorted(facet))
+        facet_ids = [int(v) for v in facet.reshape(-1).tolist()]
+        node_key = tuple(sorted(facet_ids))
 
-        facet_value = self._inner_facets_mapping.get(node_key, None)
-        if facet_value is None:  # New facet.
+        facet_value = self._inner_facets_mapping.get(node_key)
+        if facet_value is None:
+          if facet_node_coords is None:
+            raise ValueError(
+                f'Facet {facet_ids!r} was not found among element sub-facets.'
+            )
           target_nodes = self._add_nodes(
-              list(facet_node_coords[idx].reshape((-1, ndim))))  # pyrefly: ignore[unsupported-operation]
-          target_facets.append(target_nodes)
+              facet_node_coords[idx].reshape((-1, ndim))
+          )
+          target_facets_list.append(target_nodes)
           facet_perms.append(list(range(len(target_nodes))))
           self._inner_facets_mapping[node_key] = (
-              (tuple(facet), target_nodes))
-        else:  # Existing facet.
+              tuple(facet_ids),
+              target_nodes,
+          )
+        else:
           facet_orientation, target_nodes = facet_value
-          orientation_key = tuple(
-              facet.index(k) for k in facet_orientation)
+          orientation_key = tuple(facet_ids.index(k) for k in facet_orientation)
           facet_perms.append(
-              self._dim_to_orderings_mapping[facet_dim][orientation_key])
-          target_facets.append(target_nodes)
+              self._dim_to_orderings_mapping[facet_dim][orientation_key]
+          )
+          target_facets_list.append(target_nodes)
 
-      target_facets = np.take_along_axis(
-          np.array(target_facets, dtype=np.int32),
+      oriented_facets = np.take_along_axis(
+          np.array(target_facets_list, dtype=np.int32),
           np.array(facet_perms, dtype=np.int32),
           axis=-1,
       )
       target_facets_nd = self._add_facets(
-          facet_type, target_facets, target_facets_nd)
+          facet_type, oriented_facets, target_facets_nd
+      )
 
     return target_facets_nd.reshape(
-        (num_facets, self._num_target_points() ** ndim))
-
-  def _refine_elements(self):
-    """Refines elements and populate mapping from facets to secondary nodes."""
-    target_node_coords = np.einsum(
-        'mn,end->emd',
-        self.interpolator.interpolation_matrix(),
-        self.premesh.node_coords[self.premesh.elements],
+        (num_facets, self._num_target_points() ** ndim)
     )
 
-    # If discontinous, just add all the target nodes as is and we're done!
+  def _refine_elements(self) -> np.ndarray:
+    """Refines all mesh elements and populates sub-facet deduplication maps."""
+    interp_matrix = self.interpolator.interpolation_matrix().astype(
+        self._coord_dtype, copy=False
+    )
+    target_node_coords = np.einsum(
+        'mn,end->emd',
+        interp_matrix,
+        self.premesh.node_coords[self.premesh.elements],
+    ).astype(self._coord_dtype, copy=False)
+
     ndim = self.premesh.ndim
     if not self.gridpoints_1d.is_continuous():
       target_elems = self._add_nodes(target_node_coords.reshape((-1, ndim)))
       return np.array(target_elems, dtype=np.int32).reshape(
-          (self.premesh.num_elements, self._num_target_points() ** ndim))
+          (self.premesh.num_elements, self._num_target_points() ** ndim)
+      )
 
-    # Otherwise, refine elements with deduplication for the element boundaries.
     return self._refine_facets(
         facets=self.premesh.elements,
         ndim=ndim,
@@ -251,37 +262,61 @@ class _MeshRefiner:
     )
 
   def refine(self) -> Premesh:
-    """Return the refined mesh."""
+    """Executes element, physical-group, and periodic-link refinement.
+
+    Returns:
+      Refined ``Premesh`` with updated coordinates, connectivity, and boundary
+      metadata.
+
+    Raises:
+      ValueError: If any physical group in ``self.premesh`` is empty.
+    """
     elements = self._refine_elements()
-    node_coords = np.stack(self._node_coords)
+    if self._node_coords:
+      node_coords = np.stack(self._node_coords, axis=0).astype(
+          self._coord_dtype, copy=False
+      )
+    else:
+      node_coords = np.empty((0, self.premesh.ndim), dtype=self._coord_dtype)
 
-    # By this time, all facets would have been added to `inner_facets_mapping`.
-    # We use those to refine physical groups and periodic links.
-    physical_groups = {}
-
-    refine_facets_fn = lambda f: self._refine_facets(
-        f, ndim=self.premesh.ndim - 1)
+    physical_groups: dict[str, np.ndarray] = {}
     if self.premesh.physical_groups and self.gridpoints_1d.is_continuous():
       for physical_name, facets in self.premesh.physical_groups.items():
         if not facets.size:
           raise ValueError(f'Got an empty physical group "{physical_name}".')
-        physical_groups[physical_name] = refine_facets_fn(facets)
+        physical_groups[physical_name] = self._refine_facets(
+            facets, ndim=self.premesh.ndim - 1
+        )
 
-    # Refine facets which form periodic links.
-    periodic_links = None
+    periodic_links: np.ndarray | None = None
     if (
         self.premesh.periodic_links is not None
         and self.gridpoints_1d.is_continuous()
     ):
-      periodic_links = np.stack([
-          refine_facets_fn(self.premesh.periodic_links[:, 0, :]),
-          refine_facets_fn(self.premesh.periodic_links[:, 1, :]),
-      ], axis=-2)
+      periodic_links = np.stack(
+          [
+              self._refine_facets(
+                  self.premesh.periodic_links[:, 0, :],
+                  ndim=self.premesh.ndim - 1,
+              ),
+              self._refine_facets(
+                  self.premesh.periodic_links[:, 1, :],
+                  ndim=self.premesh.ndim - 1,
+              ),
+          ],
+          axis=-2,
+      )
 
+    partitions = (
+        None
+        if self.premesh.partitions is None
+        else np.asarray(self.premesh.partitions, dtype=np.int32)
+    )
     return Premesh.create(
         node_coords=node_coords,
-        elements=np.array(elements, dtype=np.int32),
+        elements=np.asarray(elements, dtype=np.int32),
         gridpoints_1d=self.gridpoints_1d,
         physical_groups=physical_groups,
         periodic_links=periodic_links,
-        partitions=self.premesh.partitions)
+        partitions=partitions,
+    )
