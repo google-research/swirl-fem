@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""A collection of premeshes."""
+"""Common structured ``Premesh`` constructors (intervals, squares, cubes)."""
 
 import collections
 from collections.abc import Sequence
 import itertools
 
+from jax.typing import ArrayLike
+from jax.typing import DTypeLike
 import more_itertools
 import numpy as np
 from swirl_fem.common import facet_util
@@ -28,39 +30,27 @@ from swirl_fem.core.premesh import Premesh
 def _unit_cube_facet_elements(
     num_elements_per_dim: int, facet: tuple[FacetDimType, ...]
 ) -> list[list[int]]:
-  """Get elements of a unit cube mesh corresponding to the given facet.
-
-  Args:
-    num_elements_per_dim: Number of elements along each dimension.
-    facet: Tuple of `FacetDimType` specifying the facet.
-
-  Returns:
-    List of elements on the facet. Each element is a list of node indices.
-  """
-
+  """Returns global vertex-index lists for elements lying on ``facet``."""
   ndim = len(facet)
-  # Create elements by iterating through all pairs of '1D' elements, which are
-  # just pairwise node indices `{(i, i + 1) | 0 <= i < num_nodes_per_dim}`.
-  elements_1d = list(
-      more_itertools.pairwise(np.arange(num_elements_per_dim + 1)))
-  dim_to_elem = {
+  elements_1d: list[tuple[int, ...]] = list(
+      more_itertools.pairwise(range(num_elements_per_dim + 1))
+  )
+  dim_to_elem: dict[FacetDimType, list[tuple[int, ...]]] = {
       FacetDimType.FIRST: [(0,)],
       FacetDimType.INNER: elements_1d,
       FacetDimType.LAST: [(num_elements_per_dim,)],
   }
+  grid_shape = (num_elements_per_dim + 1,) * ndim
 
-  # Convert node indices from N-tuples to the canonical global index.
-  def _get_node_idx(multi_idx):
-    return np.ravel_multi_index(multi_idx, [num_elements_per_dim + 1] * ndim)
-
-  elements = []
-  for element_tuple in itertools.product(*map(dim_to_elem.get, facet)):  # pyrefly: ignore[no-matching-overload]
-    # From each element N-tuple, create the N-D element containing 2^N nodes.
-    # E.g. in 2D, the element tuple ((0, 1), (5, 6)) becomes a single element
-    # containing 4 nodes: [(0, 5), (0, 6), (1, 5), (1, 6)].
+  elements: list[list[int]] = []
+  axis_ranges = [dim_to_elem[dim_type] for dim_type in facet]
+  for element_tuple in itertools.product(*axis_ranges):
     element_nd = itertools.product(*element_tuple)
-    element = map(_get_node_idx, element_nd)
-    elements.append(list(element))
+    element = [
+        int(np.ravel_multi_index(multi_idx, grid_shape))
+        for multi_idx in element_nd
+    ]
+    elements.append(element)
   return elements
 
 
@@ -70,76 +60,122 @@ def unit_cube_mesh(
     a: float = 0.0,
     b: float = 1.0,
     periodic_dims: Sequence[int] = (),
-    partitions: np.ndarray | None = None,
-):
-  """Returns a uniform mesh over the unit n-dimensional cube [a, b]^ndim.
+    partitions: ArrayLike | None = None,
+    *,
+    dtype: DTypeLike = np.float64,
+) -> Premesh:
+  """Constructs a uniform first-order hypercube ``Premesh`` on ``[a, b]^ndim``.
+
+  Non-periodic boundary faces are stored in ``physical_groups['boundary']``,
+  while axes listed in ``periodic_dims`` generate matched facet pairs in
+  ``periodic_links``.
 
   Args:
-    num_elements_per_dim: Number of elements along each dimension.
-    ndim: Dimension of the mesh.
-    a: Coordinate of the first node along each dimension.
-    b: Coordinate of the last node along each dimension.
-    periodic_dims: Dimensions along which the mesh is periodic.
-    partitions: Partitioning of the mesh, described as an `ndim`-dimensional
-      array containing partition ids between 0 and `num_partitions - 1`, where
-      num_partitions is `partitions.size`. E.g. `[[0, 1], [2, 3]]` partitions
-      a 2D unit square into 4 equal, contiguous partitions.
+    num_elements_per_dim: Positive number of elements along each axis.
+    ndim: Spatial dimension of the hypercube (at least 1). Defaults to ``2``.
+    a: Lower coordinate bound along every axis. Defaults to ``0.0``.
+    b: Upper coordinate bound along every axis (must exceed ``a``). Defaults to
+      ``1.0``.
+    periodic_dims: Sequence of axis indices in ``[0, ndim)`` with periodic
+      boundary identifications. Defaults to ``()``.
+    partitions: Optional ``ndim``-dimensional integer array defining a Cartesian
+      block decomposition of elements, with entries in ``[0, num_partitions)``
+      (e.g. ``[[0, 1], [2, 3]]`` for a 2x2 decomposition or ``[[0], [1], [2],
+      [3]]`` for a 4x1 slab decomposition). Each ``partitions.shape[axis]`` must
+      divide ``num_elements_per_dim``. If ``None``, returns an unpartitioned
+      ``Premesh``.
+    dtype: Floating-point dtype for ``node_coords``. Defaults to ``np.float64``.
 
   Returns:
-    A `Premesh` object containing the unit cube mesh.
-  """
+    First-order ``Premesh`` covering ``[a, b]^ndim``.
 
-  # Create node coordinates as the uniform cartesian grid over the unit cube.
+  Raises:
+    ValueError: If ``num_elements_per_dim < 1``, ``ndim < 1``, ``b <= a``, any
+      entry in ``periodic_dims`` is outside ``[0, ndim)``, or ``partitions`` has
+      an incompatible rank or non-dividing shape.
+  """
+  if num_elements_per_dim < 1:
+    raise ValueError(
+        f'num_elements_per_dim must be at least 1; got {num_elements_per_dim}.'
+    )
+  if ndim < 1:
+    raise ValueError(f'ndim must be at least 1; got {ndim}.')
+  if b <= a:
+    raise ValueError(f'Expected a < b; got a={a}, b={b}.')
+  for axis in periodic_dims:
+    if not 0 <= axis < ndim:
+      raise ValueError(
+          f'periodic_dims entry {axis} out of range for ndim={ndim}.'
+      )
+
+  coord_dtype = np.dtype(dtype)
   num_nodes_1d = num_elements_per_dim + 1
   num_nodes = num_nodes_1d**ndim
-  node_coords_1d = np.linspace(a, b, num=num_nodes_1d)
-  node_coords = np.meshgrid(*([node_coords_1d] * ndim), indexing='ij')
-  node_coords = np.stack(node_coords, axis=-1).reshape(num_nodes, ndim)
+  node_coords_1d = np.linspace(a, b, num=num_nodes_1d, dtype=coord_dtype)
+  coord_grids = np.meshgrid(*([node_coords_1d] * ndim), indexing='ij')
+  node_coords = np.stack(coord_grids, axis=-1).reshape(num_nodes, ndim)
 
-  elements = _unit_cube_facet_elements(
+  elem_list = _unit_cube_facet_elements(
       num_elements_per_dim, facet=(FacetDimType.INNER,) * ndim
   )
 
-  # Go over all boundary facets of the unit cube. Each axis has two
-  # boundary facets (normal to the axis).
-  axis_to_facets = collections.defaultdict(list)
+  axis_to_facets: dict[int, list[list[list[int]]]] = collections.defaultdict(
+      list
+  )
   for facet in facet_util.get_facet_types(ndim, facet_ndim=ndim - 1):
     facet_elements = _unit_cube_facet_elements(num_elements_per_dim, facet)
-    facet_axis = (facet.index(FacetDimType.FIRST) if FacetDimType.FIRST in facet
-                  else facet.index(FacetDimType.LAST))
+    facet_axis = (
+        facet.index(FacetDimType.FIRST)
+        if FacetDimType.FIRST in facet
+        else facet.index(FacetDimType.LAST)
+    )
     axis_to_facets[facet_axis].append(facet_elements)
 
-  # Add each facet to periodic links if the axis is periodic, otherwise add it
-  # to the boundary physical group.
-  boundary_facets = []
-  periodic_links = []
+  periodic_set = set(periodic_dims)
+  boundary_list: list[list[int]] = []
+  periodic_list: list[np.ndarray] = []
   for axis in range(ndim):
-    if axis in periodic_dims:
-      periodic_links.extend(np.array(axis_to_facets[axis]).transpose((1, 0, 2)))
+    if axis in periodic_set:
+      axis_pairs = np.asarray(axis_to_facets[axis], dtype=np.int32).transpose(
+          (1, 0, 2)
+      )
+      periodic_list.append(axis_pairs)
     else:
-      for facet in axis_to_facets[axis]:
-        boundary_facets.extend(facet)
+      for facet_group in axis_to_facets[axis]:
+        boundary_list.extend(facet_group)
 
-  elements = np.array(elements, dtype=np.int32)
-  periodic_links = np.array(periodic_links, dtype=np.int32)
-  boundary_facets = np.array(boundary_facets, dtype=np.int32)
-  physical_groups = {}
-  if boundary_facets.size:
-    physical_groups['boundary'] = boundary_facets
+  elements = np.asarray(elem_list, dtype=np.int32)
+  periodic_links = (
+      np.concatenate(periodic_list, axis=0) if periodic_list else None
+  )
+  physical_groups: dict[str, np.ndarray] = {}
+  if boundary_list:
+    physical_groups['boundary'] = np.asarray(boundary_list, dtype=np.int32)
 
+  part_flat: np.ndarray | None = None
   if partitions is not None:
+    part_grid = np.asarray(partitions, dtype=np.int32)
+    if part_grid.ndim != ndim:
+      raise ValueError(
+          f'Expected partitions with ndim={ndim}; got shape'
+          f' {part_grid.shape!r}.'
+      )
     for axis in range(ndim):
-      assert num_elements_per_dim % partitions.shape[axis] == 0, (
-          partitions.shape)
-      partitions = np.repeat(
-          partitions,
-          repeats=num_elements_per_dim // partitions.shape[axis],
-          axis=axis)
-    partitions = partitions.reshape(len(elements))
+      axis_parts = part_grid.shape[axis]
+      if axis_parts < 1 or num_elements_per_dim % axis_parts != 0:
+        raise ValueError(
+            f'num_elements_per_dim={num_elements_per_dim} is not divisible by'
+            f' partitions.shape[{axis}]={axis_parts}.'
+        )
+      part_grid = np.repeat(
+          part_grid, repeats=num_elements_per_dim // axis_parts, axis=axis
+      )
+    part_flat = part_grid.reshape(len(elements))
 
   return Premesh.create(
       node_coords=node_coords,
       elements=elements,
-      periodic_links=periodic_links if periodic_links.size else None,
+      periodic_links=periodic_links,
       physical_groups=physical_groups,
-      partitions=partitions)
+      partitions=part_flat,
+  )
