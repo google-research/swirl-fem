@@ -12,460 +12,779 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Finite element space defined on a mesh."""
+"""Finite element spaces, nodal q-functions, and variational forms."""
 
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
 import dataclasses
-from typing_extensions import Protocol
+import enum
+from typing import Any, Protocol, Self, TypeAlias
 
 import jax
 from jax import lax
+from jax import sharding
 from jax import vmap
-import jax.numpy as jnp
 from jax.custom_batching import custom_vmap
-
+import jax.numpy as jnp
+from swirl_fem.communication import vma
 from swirl_fem.core.interpolation import BarycentricInterpolator
 from swirl_fem.core.interpolation import Quadrature1D
 from swirl_fem.core.mesh import Mesh
 
 
-##############################
-# Definitions of Q-functions #
-##############################
+@enum.unique
+class BCType(enum.Enum):
+  """Canonical boundary condition types shared across Swirl-FEM PDE solvers."""
+
+  DIRICHLET = 'dirichlet'
+  NEUMANN = 'neumann'
 
 
 class QFunction(Protocol):
-  """Represents a q-function.
+  """Callable mapping physical coordinates ``x`` in R^d to tensor values.
 
-  A q-function with respect to a `Mesh` M, with ambient dimension `n` in
-  Euclidean space, is a function from M ⊂ ℝⁿ to ℝᵏ. We can define functions
-  using jax primitives on the coordinate `x` directly, or define nodal functions
-  associated with a `FiniteElementSpace`, where the value at a point `x` in the
-  mesh is interpolated from the nodal values on the 'nodes' in the mesh element
-  containing `x`.
-
-  The concept of q-functions is inspired from a similar usage in libCEED [1]:
+  A q-function on a ``Mesh`` with ambient dimension ``ndim`` evaluates either
+  directly on coordinates ``x`` (an analytic JAX function) or via batched nodal
+  interpolation inside a ``FiniteElementSpace`` (see ``NodalQFunction``).
+  Inspired by the q-function abstraction in libCEED [1].
 
   References:
-   1. Barra, V., Brown, J., Thompson, J., & Dudouit, Y. (2020, July).
-   High-performance operator evaluations with ease of use: libCEED’s Python
-   interface. In Proceedings of the 19th Python in Science Conference
-   (pp. 85-90).
+    [1] Barra, V., Brown, J., Thompson, J., & Dudouit, Y. (2020).
+        High-performance operator evaluations with ease of use: libCEED's
+        Python interface. In Proceedings of the 19th Python in Science
+        Conference (pp. 85-90).
   """
 
   def __call__(self, x: jax.Array) -> jax.Array:
+    """Evaluates the q-function at spatial point ``x`` of shape ``(ndim,)``."""
     ...
 
 
-class Form(Protocol):
-  """A higher order function mapping q-functions to a functional.
-
-  A `Form` is a map from multiple q-functions to a single scalar-valued
-  q-function. We implicitly assume that target q-function is going to be
-  integrated over the mesh to obtain the scalar integral. Thus, the `Form`
-  implicitly represents a mapping from q-functions to a scalar. Typically, the
-  q-functions are 'nodal' q-functions, which are vectors belonging to a
-  `FiniteElementSpace`. So the `Form` may be thought of as a mapping from
-  vectors to a scalar.
-  """
-
-  def __call__(self, *args: QFunction) -> QFunction:
-    ...
+# Multilinear integrand mapping one or more `QFunction`s (e.g. `(u, v)` for a
+# bilinear form or `(u, w, v)` for a trilinear form) to a scalar `QFunction`.
+Form: TypeAlias = Callable[..., QFunction]
 
 
 @dataclasses.dataclass
-class NodalQFunction(QFunction):
-  """Represents a nodal function in a FiniteElementSpace.
+class NodalQFunction:
+  """Base q-function interpolated from per-element nodal values on a space.
 
-  An abstract class which allows the action of evaluating the q-function over
-  each quadrature point in each mesh element to be overridden in a custom
-  fashion, allowing greater flexibility and efficient execution. For instance,
-  a q-function can utilize precomputed per-quadrature point jacobians or other
-  'global' information when evaluating the function over a mesh. To obtain more
-  efficient versions of the evaluation, a q-function can invoke einsums over all
-  elements and quadrature points instead of weighted sums at each quadrature
-  point.
+  Uses nested ``jax.custom_vmap`` rules so pointwise expressions written in a
+  ``Form`` lower directly to vectorized element-by-quadrature-point tensor
+  contractions in ``_evaluate`` when traced by ``FiniteElementSpace.evaluate``.
 
   Attributes:
-    fespace: The underlying `FiniteElementSpace` that the nodal function is
-      defined over.
-    value_shape: The shape of each value of the q-function. The shape of the
-      evaluation over every element's quadrature nodes would be `(num elements,
-      num quadrature points per element) + value_shape`
-      Default: ()
-    u_local: The local (per-element) nodal values, shaped `(num elements,
-      num nodes per element) + value_shape`. For instance, obtained by
-      `u_local = fespace.mesh.gather(u)` from the nodal values `u` shaped
-      as `(num_nodes,) + value_shape`.
+    fespace: ``FiniteElementSpace`` defining the element basis and geometry.
+    value_shape: Per-point value shape (``()`` for scalars, ``(ndim,)`` for
+      vectors).
+    u_local: Optional element-local nodal array of shape ``(num_elements,
+      num_nodes_per_element, *value_shape)`` (or with a leading
+      ``num_partitions`` dimension when paired with a sharded ``fespace``).
+      ``None`` denotes a linear-functional placeholder in ``local_covector``.
   """
-  fespace: 'FiniteElementSpace'
+
+  fespace: FiniteElementSpace
   value_shape: tuple[int, ...] = dataclasses.field(init=False)
   u_local: jax.Array | None = None
 
-  def __init__(self,
-               fespace: 'FiniteElementSpace',
-               value_shape: tuple[int, ...],
-               u_local: jax.Array | None):
+  def __init__(
+      self,
+      fespace: FiniteElementSpace,
+      value_shape: tuple[int, ...],
+      u_local: jax.Array | None,
+  ) -> None:
+    """Initializes a nodal q-function and validates ``u_local`` shape."""
     self.fespace = fespace
     self.value_shape = value_shape
     self.u_local = u_local
+    prefix: tuple[int, ...] = (
+        (fespace.mesh.num_partitions,)
+        if fespace.mesh.has_partition_dim()
+        else ()
+    )
     expected_shape = (
-        fespace.num_elements, fespace.mesh.num_nodes_per_element,
-    ) + self.value_shape
+        prefix
+        + (fespace.num_elements, fespace.mesh.num_nodes_per_element)
+        + self.value_shape
+    )
     if u_local is not None and u_local.shape != expected_shape:
-      raise ValueError('shape:', u_local.shape)
+      raise ValueError(
+          f'Expected u_local shape {expected_shape!r}; got {u_local.shape!r}.'
+      )
+
+  def _require_u_local(self) -> jax.Array:
+    """Returns ``self.u_local``, raising ``ValueError`` if unset."""
+    if self.u_local is None:
+      raise ValueError(
+          'Cannot evaluate a placeholder NodalQFunction with u_local=None.'
+      )
+    return self.u_local
 
   def _evaluate(self) -> jax.Array:
-    """Evaluates the function on each elements' quadrature points."""
+    """Evaluates the function at all quadrature points of all local elements."""
     raise NotImplementedError
 
-  def __call__(self, x) -> jax.Array:
+  def __call__(self, x: jax.Array) -> jax.Array:
+    """Evaluates at point ``x`` when twice-``vmap``ped over elements & quad."""
+    if self.fespace.mesh.has_partition_dim():
+      raise ValueError(
+          'Sharded NodalQFunction cannot be called inside an unmapped closure;'
+          ' evaluate composed variational integrands inside `mesh.jit(...)`.'
+      )
     ndim = self.fespace.mesh.ndim
+    num_quad = self.fespace.num_quadrature_points_per_element
+    num_elem = self.fespace.num_elements
 
-    # A function at a point x inside the domain. The implementation is never
-    # reached except during tracing.
     @custom_vmap
-    def _f(x):
-      assert x.shape == (ndim,)
-      return jnp.ones((), dtype=x.dtype)
+    def _eval_point(pt: jax.Array) -> jax.Array:
+      if pt.shape != (ndim,):
+        raise ValueError(f'Expected point shape ({ndim},); got {pt.shape!r}.')
+      return jnp.ones((), dtype=pt.dtype)
 
-    # The batching rule for _f specifies the function _f_batched which returns
-    # evaluations on each quadrature point in a single, unspecified, element.
-    @_f.def_vmap
-    def _f_rule(axis_size, in_batched, xs):
-      assert axis_size == (
-          self.fespace.num_quadrature_points_per_element), axis_size
-      return _f_batched(xs), in_batched[0]
-
-    # Next, we define the evaluation of the function at each quadrature point
-    # inside a single element. Similarly, the function implementation is never
-    # reached except during tracing time.
     @custom_vmap
-    def _f_batched(xs):
-      assert xs.shape == (
-          (self.fespace.num_quadrature_points_per_element, ndim,)), xs.shape
-      return jnp.ones(len(xs), dtype=xs.dtype)
+    def _eval_element(pts: jax.Array) -> jax.Array:
+      if pts.shape != (num_quad, ndim):
+        raise ValueError(
+            f'Expected element quad shape {(num_quad, ndim)!r}; got'
+            f' {pts.shape!r}.'
+        )
+      return jnp.ones((len(pts),), dtype=pts.dtype)
 
-    # The batching rule for `_f_batched` specifies a function which evaluates on
-    # each quadrature point in each element in the underlying mesh.
-    @_f_batched.def_vmap
-    def _f_batched_rule(axis_size, in_batched, xs):
-      assert axis_size == self.fespace.num_elements, axis_size
-      return _f_batched_batched(xs), in_batched[0]
-
-    # Finally, we reach the twice vmapped function (once over each quadrature
-    # nodes, and a second time over each element). We can now actually evaluate
-    # the function using the nodal values on each element's quadrature points.
-    def _f_batched_batched(xs):
-      assert xs.shape == (self.fespace.num_elements,
-                          self.fespace.num_quadrature_points_per_element,
-                          ndim), xs.shape
-      # The evaluation doesn't actually use the coordinates. Just the nodal
-      # values should be enough.
-      del xs
+    def _eval_mesh(pts: jax.Array) -> jax.Array:
+      if pts.shape != (num_elem, num_quad, ndim):
+        raise ValueError(
+            f'Expected mesh quad shape {(num_elem, num_quad, ndim)!r}; got'
+            f' {pts.shape!r}.'
+        )
       return self._evaluate()
 
-    return _f(x)
+    @_eval_point.def_vmap
+    def _point_vmap_rule(
+        axis_size: int, in_batched: tuple[bool, ...], pts: jax.Array
+    ) -> tuple[jax.Array, bool]:
+      if axis_size != num_quad:
+        raise ValueError(
+            f'Expected quadrature vmap size {num_quad}; got {axis_size}.'
+        )
+      return _eval_element(pts), in_batched[0]
+
+    @_eval_element.def_vmap
+    def _element_vmap_rule(
+        axis_size: int, in_batched: tuple[bool, ...], pts: jax.Array
+    ) -> tuple[jax.Array, bool]:
+      if axis_size != num_elem:
+        raise ValueError(
+            f'Expected element vmap size {num_elem}; got {axis_size}.'
+        )
+      return _eval_mesh(pts), in_batched[0]
+
+    return _eval_point(x)
 
 
 @dataclasses.dataclass
 class ScalarNodalQFunction(NodalQFunction):
-  """A scalar-valued function on a mesh interpolated from nodal values."""
+  """Scalar-valued q-function interpolated from per-element nodal values."""
 
-  def __init__(self, fespace: 'FiniteElementSpace',
-               u_local: jax.Array | None = None):
+  def __init__(
+      self,
+      fespace: FiniteElementSpace,
+      u_local: jax.Array | None = None,
+  ) -> None:
+    """Initializes a scalar nodal q-function on ``fespace``."""
     super().__init__(fespace, value_shape=(), u_local=u_local)
 
-  def _evaluate(self):
-    return vmap(self.fespace.interpolator.interpolate)(self.u_local)  # pyrefly: ignore[bad-argument-type]
+  def _evaluate(self) -> jax.Array:
+    """Interpolates scalar values to ``(num_elements, num_quad_points)``."""
+    return vmap(self.fespace.interpolator.interpolate)(self._require_u_local())
 
 
 @dataclasses.dataclass
 class ScalarNodalQFunctionGrad(NodalQFunction):
-  """The gradient of a `ScalarNodalQFunction`."""
+  """Physical-space gradient of a ``ScalarNodalQFunction``."""
 
-  def __init__(self, fespace: 'FiniteElementSpace',
-               u_local: jax.Array | None = None):
+  def __init__(
+      self,
+      fespace: FiniteElementSpace,
+      u_local: jax.Array | None = None,
+  ) -> None:
+    """Initializes a scalar-gradient nodal q-function on ``fespace``."""
     super().__init__(fespace, value_shape=(), u_local=u_local)
 
-  def _evaluate(self):
+  def _evaluate(self) -> jax.Array:
+    """Evaluates gradients shaped ``(num_elements, num_quad_points, ndim)``."""
     elem_grads = vmap(self.fespace.interpolator.interpolate_grad)(
-        self.u_local)
-    return jnp.einsum('mqi,mqji->mqj', elem_grads,
-                      self.fespace.invjacs,
-                      precision=lax.Precision.HIGHEST)
+        self._require_u_local()
+    )
+    axes = vma.union_varying_axes(elem_grads, self.fespace.invjacs)
+    grads_v = vma.ensure_varying(elem_grads, axes)
+    invjacs_v = vma.ensure_varying(
+        jnp.asarray(self.fespace.invjacs, dtype=elem_grads.dtype), axes
+    )
+    return jnp.einsum(
+        'mqi,mqji->mqj', grads_v, invjacs_v, precision=lax.Precision.HIGHEST
+    )
 
 
 @dataclasses.dataclass
 class VectorNodalQFunction(NodalQFunction):
-  """A vector-valued function on a mesh interpolated from nodal values."""
+  """Vector-valued q-function interpolated from per-element nodal values."""
 
-  def __init__(self, fespace: 'FiniteElementSpace',
-               u_local: jax.Array | None = None):
-    super().__init__(fespace, value_shape=(fespace.mesh.ndim,),
-                     u_local=u_local)
+  def __init__(
+      self,
+      fespace: FiniteElementSpace,
+      u_local: jax.Array | None = None,
+  ) -> None:
+    """Initializes an ``ndim``-vector nodal q-function on ``fespace``."""
+    super().__init__(fespace, value_shape=(fespace.mesh.ndim,), u_local=u_local)
 
-  def _evaluate(self):
-    return vmap(vmap(self.fespace.interpolator.interpolate),
-                in_axes=-1, out_axes=-1)(self.u_local)  # pyrefly: ignore[bad-argument-type]
+  def _evaluate(self) -> jax.Array:
+    """Interpolates vectors to ``(num_elements, num_quad_points, ndim)``."""
+    return vmap(
+        vmap(self.fespace.interpolator.interpolate), in_axes=-1, out_axes=-1
+    )(self._require_u_local())
 
 
 @dataclasses.dataclass
 class VectorNodalQFunctionGrad(NodalQFunction):
-  """The gradient of a `VectorNodalQFunction`."""
+  """Physical-space Jacobian of a ``VectorNodalQFunction``."""
 
-  def __init__(self, fespace: 'FiniteElementSpace',
-               u_local: jax.Array | None = None):
-    super().__init__(fespace, value_shape=(fespace.mesh.ndim,),
-                     u_local=u_local)
+  def __init__(
+      self,
+      fespace: FiniteElementSpace,
+      u_local: jax.Array | None = None,
+  ) -> None:
+    """Initializes a vector-gradient nodal q-function on ``fespace``."""
+    super().__init__(fespace, value_shape=(fespace.mesh.ndim,), u_local=u_local)
 
-  def _evaluate(self):
-    elem_grads = vmap(vmap(self.fespace.interpolator.interpolate_grad),
-                      in_axes=-1, out_axes=-1)(self.u_local)
-    return jnp.einsum('mqik,mqji->mqjk', elem_grads,
-                      self.fespace.invjacs, precision=lax.Precision.HIGHEST)
+  def _evaluate(self) -> jax.Array:
+    """Evaluates ``du_k / dx_j`` with shape ``(num_elem, num_quad, d, d)``."""
+    elem_grads = vmap(
+        vmap(self.fespace.interpolator.interpolate_grad),
+        in_axes=-1,
+        out_axes=-1,
+    )(self._require_u_local())
+    axes = vma.union_varying_axes(elem_grads, self.fespace.invjacs)
+    grads_v = vma.ensure_varying(elem_grads, axes)
+    invjacs_v = vma.ensure_varying(
+        jnp.asarray(self.fespace.invjacs, dtype=elem_grads.dtype), axes
+    )
+    return jnp.einsum(
+        'mqik,mqji->mqjk', grads_v, invjacs_v, precision=lax.Precision.HIGHEST
+    )
 
 
-############################
-# Operators on Q-functions #
-############################
+def _entry(mats: jax.Array, i: int, j: int) -> jax.Array:
+  """Extracts ``mats[..., i, j]`` via contractions (VMA-safe under AD)."""
+  n = mats.shape[-1]
+  ei = vma.ensure_matching_vma(
+      jnp.asarray(jnp.eye(n, dtype=mats.dtype)[i]), mats
+  )
+  ej = vma.ensure_matching_vma(
+      jnp.asarray(jnp.eye(n, dtype=mats.dtype)[j]), mats
+  )
+  return jnp.einsum(
+      '...ij,i,j->...', mats, ei, ej, precision=lax.Precision.HIGHEST
+  )
+
+
+def _matrix_inv_and_det(
+    mats: jax.Array, eye: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+  """Computes exact inverse and determinant for small ``(..., d, d)`` arrays."""
+  ndim = mats.shape[-1]
+  if ndim == 1:
+    det = _entry(mats, 0, 0)
+    return vma.reciprocal_vma(det)[..., None, None] * eye, det
+  if ndim == 2:
+    a00, a01 = _entry(mats, 0, 0), _entry(mats, 0, 1)
+    a10, a11 = _entry(mats, 1, 0), _entry(mats, 1, 1)
+    det = a00 * a11 - a01 * a10
+    adj = jnp.stack(
+        (jnp.stack((a11, -a01), axis=-1), jnp.stack((-a10, a00), axis=-1)),
+        axis=-2,
+    )
+    return adj * vma.reciprocal_vma(det)[..., None, None], det
+  if ndim == 3:
+    a00, a01, a02 = _entry(mats, 0, 0), _entry(mats, 0, 1), _entry(mats, 0, 2)
+    a10, a11, a12 = _entry(mats, 1, 0), _entry(mats, 1, 1), _entry(mats, 1, 2)
+    a20, a21, a22 = _entry(mats, 2, 0), _entry(mats, 2, 1), _entry(mats, 2, 2)
+    c00 = a11 * a22 - a12 * a21
+    c01 = a12 * a20 - a10 * a22
+    c02 = a10 * a21 - a11 * a20
+    c10 = a02 * a21 - a01 * a22
+    c11 = a00 * a22 - a02 * a20
+    c12 = a01 * a20 - a00 * a21
+    c20 = a01 * a12 - a02 * a11
+    c21 = a02 * a10 - a00 * a12
+    c22 = a00 * a11 - a01 * a10
+    det = a00 * c00 + a01 * c01 + a02 * c02
+    adj = jnp.stack(
+        (
+            jnp.stack((c00, c10, c20), axis=-1),
+            jnp.stack((c01, c11, c21), axis=-1),
+            jnp.stack((c02, c12, c22), axis=-1),
+        ),
+        axis=-2,
+    )
+    return adj * vma.reciprocal_vma(det)[..., None, None], det
+  inv = jnp.linalg.solve(mats, jnp.broadcast_to(eye, mats.shape))
+  return inv, jnp.linalg.det(mats)
 
 
 def grad(f: QFunction) -> QFunction:
-  """Gradient of a QFunction."""
+  """Returns the physical-space gradient operator applied to q-function ``f``.
+
+  Dispatches ``ScalarNodalQFunction`` and ``VectorNodalQFunction`` to their
+  element-wise isoparametric gradient classes, and falls back to automatic
+  differentiation for analytic coordinate functions (reverse-mode for scalar
+  outputs and forward-mode Jacobian for vector or tensor outputs).
+
+  Args:
+    f: Scalar- or vector-valued ``QFunction``.
+
+  Returns:
+    ``QFunction`` evaluating ``grad(f)(x)`` (shape ``(ndim,)`` for scalar ``f``,
+    or ``(ndim, *value_shape)`` with entry ``[j, *k] = df_k / dx_j`` for
+    non-scalar ``f``).
+  """
   if isinstance(f, ScalarNodalQFunction):
     return ScalarNodalQFunctionGrad(fespace=f.fespace, u_local=f.u_local)
-  elif isinstance(f, VectorNodalQFunction):
+  if isinstance(f, VectorNodalQFunction):
     return VectorNodalQFunctionGrad(fespace=f.fespace, u_local=f.u_local)
-  # We expect that it's a jax function of the coordinate (x), in which case
-  # fall back to the symbolic implementation of gradient.
-  return jax.grad(f)
+
+  def _grad_f(x: jax.Array) -> jax.Array:
+    if jax.eval_shape(f, x).ndim == 0:
+      y, vjp_fn = jax.vjp(f, x)
+      one = vma.ensure_matching_vma(jnp.ones((), dtype=y.dtype), y)
+      (gx,) = vjp_fn(one)
+      return gx
+    basis = vma.ensure_matching_vma(jnp.eye(x.shape[0], dtype=x.dtype), x)
+    return vmap(lambda tangent: jax.jvp(f, (x,), (tangent,))[1])(basis)
+
+  return _grad_f
 
 
 def div(f: QFunction) -> QFunction:
-  """Divergence of a vector-valued QFunction."""
-  def _divf(x: jax.Array) -> jax.Array:
-    return jnp.trace(grad(f)(x))
-  return _divf
+  """Returns the physical-space divergence of a vector-valued ``QFunction``.
+
+  Args:
+    f: Vector-valued ``QFunction`` (either ``VectorNodalQFunction`` or an
+      analytic callable ``x -> R^ndim``).
+
+  Returns:
+    Scalar-valued ``QFunction`` evaluating ``tr(grad(f)(x))``.
+  """
+  grad_f = grad(f)
+
+  def _div_f(x: jax.Array) -> jax.Array:
+    jac = grad_f(x)
+    eye = vma.ensure_matching_vma(jnp.eye(jac.shape[0], dtype=jac.dtype), jac)
+    return jnp.einsum('ij,ij->', jac, eye, precision=lax.Precision.HIGHEST)
+
+  return _div_f
 
 
-######################
-# FiniteElementSpace #
-######################
-
-
+@jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class FiniteElementSpace:
-  """Represents a finite element space defined on a `Mesh`.
+  """Finite element function space on a ``Mesh``, registered as a JAX PyTree.
 
-  This class defines a finite dimensional vector space V over reals whose basis
-  elements are nodal basis functions defined on a mesh. The ith nodal basis
-  function φᵢ attains a value of 1 the ith node of the mesh and 0 on every other
-  node. Using this basis, each element `v ∈ V`, may be represented as a vector
-  in ℝⁿ, where `n` is the number of nodes in the `Mesh`. See [2] or any other
-  standard finite element textbooks for more details on the construction.
-
-  This class primarily provides functionalities for (a) constructing functions
-  in `V` from the primitives `evaluate` and `evaluate_grad`; (b) integrating
-  functions `v ∈ V` over the mesh; and (c) obtaining representations of linear
-  functionals `F ∊ V*` in the dual basis [1] to the one used for `V`.
-
-  ### References
-  1. Dual space. Wikipedia. https://en.wikipedia.org/wiki/Dual_space
-  2. Elman, H.C., Silvester, D.J., & Wathen, A.J. (2005). Finite Elements and
-     Fast Iterative Solvers: with Applications in Incompressible Fluid Dynamics.
-  3. Riesz representation theorem. Wikipedia.
-     https://en.wikipedia.org/wiki/Riesz_representation_theorem
+  Precomputes isoparametric quadrature coordinates, Jacobian inverses, and
+  Jacobian determinants on every element [1, 2, 3]. Supports both single-device
+  and distributed sharded ``Mesh`` instances (masking padded ``SENTINEL``
+  elements to nonsingular identities before inversion and zero afterward so
+  forward evaluations, global reductions, and ``jax.grad`` are all NaN-free).
 
   Attributes:
-    mesh: The `Mesh` over which the continuous functions are defined.
-    quadrature: A `Quadrature1D` instance which specifies the quadrature rule on
-      the 1D reference elements. It is used to integrate over N-D elements using
-      the tensor-product construction. Only the quadrature weights are used from
-      this object; while the `interpolator` contains references to the
-      quadrature nodes.
-    interpolator: A `BarycentricInterpolator` used to interpolate nodal
-      functions and their gradients on each element to the quadrature points.
-      The `quadrature` nodes must agree with the interpolator's evaluation
-      points: `interpolator.eval_points_1d`.
-    invjacs: The inverse of the jacobian of the mapping from reference elements
-      to the mesh element, precomputed for each element at its quadrature
-      points. Shaped `(num elements, num quadrature points, ndim, ndim)`.
-    jacdets: The determinant of the jacobian of the mapping from reference
-      to the mesh element, precomputed for each element at its quadrature
-      points. Shaped `(num elements, num quadrature points)`.
-    quad_coords: Coordinates of the quadrature nodes on each element.
-      Shaped `(num elements, num quadrature points, ndim)`.
+    mesh: Underlying ``Mesh`` PyTree (single-device or sharded).
+    quadrature: 1D quadrature rule generating tensor-product element integration
+      (static metadata).
+    interpolator: ``BarycentricInterpolator`` mapping element collocation nodes
+      to quadrature points (static metadata).
+    invjacs: Inverse Jacobian tensor of shape ``(num_elements, num_quad_points,
+      ndim, ndim)`` locally (or with leading ``num_partitions`` when sharded);
+      zero on padded elements.
+    jacdets: Jacobian determinant array of shape ``(num_elements,
+      num_quad_points)`` locally (or with leading ``num_partitions`` when
+      sharded); zero on padded elements.
+    quad_coords: Physical quadrature coordinates of shape ``(num_elements,
+      num_quad_points, ndim)`` locally (or with leading ``num_partitions`` when
+      sharded); zero on padded elements.
+
+  References:
+    [1] Dual space. Wikipedia. https://en.wikipedia.org/wiki/Dual_space
+    [2] Elman, H. C., Silvester, D. J., & Wathen, A. J. (2005). Finite Elements
+        and Fast Iterative Solvers: with Applications in Incompressible Fluid
+        Dynamics. Oxford University Press.
+    [3] Riesz representation theorem. Wikipedia.
+        https://en.wikipedia.org/wiki/Riesz_representation_theorem
   """
+
   mesh: Mesh
-  quadrature: Quadrature1D
-  interpolator: BarycentricInterpolator
+  quadrature: Quadrature1D = dataclasses.field(metadata={'static': True})
+  interpolator: BarycentricInterpolator = dataclasses.field(
+      metadata={'static': True}
+  )
   invjacs: jax.Array
   jacdets: jax.Array
   quad_coords: jax.Array
 
-  @classmethod
-  def create(cls, mesh: Mesh, quadrature: Quadrature1D) -> 'FiniteElementSpace':
-    """Creates a `FiniteElementSpace` object.
-
-    This function mainly precomputes jacobian inverses and determinants.
+  def replace(self, **changes: Any) -> Self:
+    """Returns a copy of this ``FiniteElementSpace`` with updated fields.
 
     Args:
-      mesh: The underlying N-dimensional mesh on which the finite element space
-        is defined.
-      quadrature: A `Quadrature1D` object used for integration on each element.
-        The quadrature nodes and weights are used for each dimension; the
-        N-dimensional quadrature rule is derived from the tensor-product of
-        the 1D nodes.
+      **changes: Field names and replacement values forwarded to
+        ``dataclasses.replace``.
 
     Returns:
-      The `FiniteElementSpace` object.
+      New ``FiniteElementSpace`` instance with ``changes`` applied.
     """
-    # Construct the `BarycentricInterpolator` from the given gridpoints and the
-    # quadrature rule.
+    return dataclasses.replace(self, **changes)
+
+  @classmethod
+  def create(cls, mesh: Mesh, quadrature: Quadrature1D) -> Self:
+    """Constructs a ``FiniteElementSpace`` and precomputes element geometry.
+
+    Works on unpartitioned meshes, inside per-partition ``jax.shard_map`` /
+    ``Mesh.jit`` contexts, and directly on top-level sharded ``Mesh`` instances
+    (returning a ``FiniteElementSpace`` whose geometric arrays inherit
+    ``mesh.sharding``). Preserves ``mesh.node_coords.dtype``.
+
+    Args:
+      mesh: ``Mesh`` over which basis functions are defined.
+      quadrature: 1D quadrature rule applied along each reference axis.
+
+    Returns:
+      Initialized ``FiniteElementSpace`` PyTree.
+    """
+    if mesh.gridpoints_1d.num_points < 2:
+      raise ValueError(
+          'FiniteElementSpace.create requires at least 2 gridpoints per axis'
+          f' to define element Jacobians; got {mesh.gridpoints_1d.num_points}.'
+      )
+    if mesh.has_partition_dim():
+      return mesh.jit(lambda local_mesh: cls.create(local_mesh, quadrature))(
+          mesh
+      )
+
     interpolator = BarycentricInterpolator(
         ndim=mesh.ndim,
         gridpoints_1d=mesh.gridpoints_1d,
-        evalpoints_1d=quadrature.nodes)
-    # Gather the coordinates of the nodes within each element.
+        evalpoints_1d=quadrature.nodes,
+    )
     elem_coords = mesh.element_coords()
-    # vmap across elements and ndims.
     quad_coords = vmap(vmap(interpolator.interpolate, in_axes=-1, out_axes=-1))(
-        elem_coords)
+        elem_coords
+    )
+    jacs = vmap(vmap(interpolator.interpolate_grad, in_axes=-1, out_axes=-1))(
+        elem_coords
+    )
 
-    # Compute jacobians by computing the N-dimensional derivative of the
-    # coordinates. The result has shape
-    # `(num elements, num quadrature points, ndim, ndim)`.
-    jacs = jnp.einsum('mnj,qni->mqij', elem_coords,
-                      interpolator.interpolation_matrix_grad(),
-                      precision=lax.Precision.HIGHEST)
+    # Substitute identity Jacobians on padded sentinel elements before inverting
+    # and taking determinants so both forward and reverse-mode AD stay finite,
+    # then zero geometric factors so padded elements contribute nothing. Use
+    # `|det J|` for quadrature measure while preserving the sign of `J^{-1}` so
+    # orientation-reversed elements integrate with positive volume and exact
+    # physical derivatives.
+    valid_elem = mesh.element_mask()[:, None]
+    geom_axes = vma.union_varying_axes(jacs, valid_elem, quad_coords)
+    valid_v = vma.ensure_varying(valid_elem, geom_axes)
+    jacs_v = vma.ensure_varying(jacs, geom_axes)
+    quad_v = vma.ensure_varying(quad_coords, geom_axes)
+    eye = vma.ensure_varying(jnp.eye(mesh.ndim, dtype=jacs.dtype), geom_axes)
+    safe_jacs = vma.safe_where(valid_v[..., None, None], jacs_v, eye)
+    raw_invjacs, raw_jacdets = _matrix_inv_and_det(safe_jacs, eye)
 
-    # Next, for each element and each quadrature point within an element,
-    # compute the `d x d` matrix inverse and its determinant. We vmap first over
-    # the elements, and second over the quadrature nodes.
-    invjacs = vmap(vmap(jnp.linalg.inv))(jacs)
-    jacdets = vmap(vmap(jnp.linalg.det))(jacs)
-    return cls(mesh=mesh, quadrature=quadrature, interpolator=interpolator,
-               invjacs=invjacs, jacdets=jacdets, quad_coords=quad_coords)
+    det_zero = vma.ensure_matching_vma(
+        jnp.zeros((), dtype=raw_jacdets.dtype), raw_jacdets
+    )
+    abs_jacdets = vma.safe_where(
+        raw_jacdets < det_zero, -raw_jacdets, raw_jacdets
+    )
+    zero_inv = jnp.zeros(raw_invjacs.shape, dtype=raw_invjacs.dtype)
+    zero_det = jnp.zeros(abs_jacdets.shape, dtype=abs_jacdets.dtype)
+    zero_quad = jnp.zeros(quad_v.shape, dtype=quad_v.dtype)
+    invjacs = vma.safe_where(valid_v[..., None, None], raw_invjacs, zero_inv)
+    jacdets = vma.safe_where(valid_v, abs_jacdets, zero_det)
+    quad_coords = vma.safe_where(valid_v[..., None], quad_v, zero_quad)
+    return cls(
+        mesh=mesh,
+        quadrature=quadrature,
+        interpolator=interpolator,
+        invjacs=invjacs,
+        jacdets=jacdets,
+        quad_coords=quad_coords,
+    )
 
   @property
   def num_elements(self) -> int:
-    """Number of elements in the underlying mesh."""
+    """Number of elements in the underlying mesh (per partition if sharded)."""
     return self.mesh.num_elements
 
   @property
   def num_quadrature_points_per_element(self) -> int:
-    """Number of quadrature points per element."""
-    return int(self.quadrature.num_points ** self.mesh.ndim)
+    """Number of tensor-product quadrature points per element."""
+    return int(self.quadrature.num_points**self.mesh.ndim)
 
-  def _evaluate(self, f: QFunction) -> jax.Array:
-    """Evaluates a q-function on each element's quadrature nodes."""
+  def evaluate(self, f: QFunction) -> jax.Array:
+    """Evaluates q-function ``f`` at every quadrature point of every element.
+
+    Args:
+      f: ``QFunction`` to evaluate on ``self.quad_coords``.
+
+    Returns:
+      ``jax.Array`` of shape
+      ``(num_elements, num_quadrature_points_per_element, *value_shape)``.
+    """
     return vmap(vmap(f))(self.quad_coords)
 
-  def scalar_function(self, u_local: jax.Array | None):
-    """Returns a scalar-valued nodal function given the local nodal values."""
-    expected_shape = (self.num_elements, self.mesh.num_nodes_per_element)
-    if u_local is not None and u_local.shape != expected_shape:
-      raise ValueError(
-          f'Expecting shape {expected_shape} but got {u_local.shape=}')
+  def _evaluate(self, f: QFunction) -> jax.Array:
+    """Backwards-compatible alias for ``evaluate``."""
+    return self.evaluate(f)
+
+  def scalar_function(self, u_local: jax.Array | None) -> ScalarNodalQFunction:
+    """Creates a ``ScalarNodalQFunction`` from element-local nodal values.
+
+    Args:
+      u_local: Optional array of shape ``(num_elements, num_nodes_per_element)``
+        (or with leading ``num_partitions`` when
+        ``self.mesh.has_partition_dim()`` is true), or ``None`` for a
+        linear-functional placeholder.
+
+    Returns:
+      ``ScalarNodalQFunction`` bound to ``self``.
+
+    Raises:
+      ValueError: If ``u_local`` is not ``None`` and has an unexpected shape.
+    """
     return ScalarNodalQFunction(fespace=self, u_local=u_local)
 
-  def vector_function(self, u_local: jax.Array | None):
-    """Returns a vector-valued nodal function given the local nodal values."""
-    expected_shape = (self.num_elements, self.mesh.num_nodes_per_element,
-                      self.mesh.ndim)
-    if u_local is not None and u_local.shape != expected_shape:
-      raise ValueError(
-          f'Expecting shape {expected_shape} but got {u_local.shape=}')
+  def vector_function(self, u_local: jax.Array | None) -> VectorNodalQFunction:
+    """Creates a ``VectorNodalQFunction`` from element-local nodal values.
+
+    Args:
+      u_local: Optional array of shape ``(num_elements, num_nodes_per_element,
+        ndim)`` (or with leading ``num_partitions`` when
+        ``self.mesh.has_partition_dim()`` is true), or ``None`` for a
+        linear-functional placeholder.
+
+    Returns:
+      ``VectorNodalQFunction`` bound to ``self``.
+
+    Raises:
+      ValueError: If ``u_local`` is not ``None`` and has an unexpected shape.
+    """
     return VectorNodalQFunction(fespace=self, u_local=u_local)
 
-  def integrate(self, f: QFunction) -> jax.Array:
-    """Integrates a function evaluated on the mesh elements.
+  def integrate_local(self, f: QFunction) -> jax.Array:
+    """Integrates scalar q-function ``f`` over the local partition's elements.
 
-    We integrate using quadrature rule on the reference element; and multiply
-    by the determinant of the Jacobian to obtain the corresponding integral on
-    the mesh element. Finally, we sum up the integrals on each element to obtain
-    the scalar integral.
+    Does not perform a cross-partition reduction; use ``integrate`` for the
+    global domain integral across a partitioned mesh.
 
     Args:
-      f: The q-function to integrate
+      f: Scalar-valued ``QFunction`` defined on ``self``.
 
     Returns:
-      The scalar integral value.
+      Scalar ``jax.Array`` giving the local partition integral, preserving
+      single precision when both ``f`` and ``self.jacdets`` are ``float32``.
+
+    Raises:
+      ValueError: If ``f`` does not evaluate to scalars at quadrature points.
     """
-    w = self._evaluate(f)
-    expected_shape = (self.num_elements, self.num_quadrature_points_per_element)
-    if w.shape != expected_shape:
+    values = self.evaluate(f)
+    expected_shape = (
+        self.num_elements,
+        self.num_quadrature_points_per_element,
+    )
+    if values.shape != expected_shape:
       raise ValueError(
-          'Expecting an array of shape (num elements, num quadrature points), '
-          f'that is ({expected_shape}) but got: {w.shape}')
-    quad_weights = self.quadrature.weights_nd(self.interpolator.ndim)
-    return jnp.einsum('mq,mq,q->', w, self.jacdets, quad_weights,
-                      precision=lax.Precision.HIGHEST)
+          'Expected scalar quadrature evaluations of shape'
+          f' {expected_shape!r}, got {values.shape!r}.'
+      )
+    out_dtype = jnp.result_type(values.dtype, self.jacdets.dtype)
+    axes = vma.union_varying_axes(values, self.jacdets)
+    vals_v = vma.ensure_varying(values.astype(out_dtype), axes)
+    dets_v = vma.ensure_varying(self.jacdets.astype(out_dtype), axes)
+    quad_weights = vma.array_const(
+        self.quadrature.weights_nd(self.interpolator.ndim), out_dtype, vals_v
+    )
+    return jnp.einsum(
+        'mq,mq,q->',
+        vals_v,
+        dets_v,
+        quad_weights,
+        precision=lax.Precision.HIGHEST,
+    )
 
-  def local_covector(
-      self, form: Form, funs: tuple[NodalQFunction, ...]
-  ) -> jax.Array:
-    """The local covector of a functional operating locally on each element.
+  def integrate(self, f: QFunction) -> jax.Array:
+    """Integrates scalar q-function ``f`` over the full mesh domain.
 
-    Returns the local covector representation of the linear functional described
-    below, of shape (num elements, num nodes per element). The actual covector
-    may be obtained by `self.mesh.scatter` on the local covector.
-
-    The form is specified as a callable which accepts multiple q-functions, each
-    representing a vector `f` in `V`, and outputs a single, scalar-valued
-    q-function. The value of the form is obtained by subsequently integrating
-    the resulting q-function using `integrate`.
-
-    For example the bilinear form `L(u, v) = ∫uv dΩ` can be specified in this
-    intermediate format as:
-
-    ```python
-      def l(u, v):
-        return lambda x: u(x) * v(x)
-    ```
-    The actual value of the form `L(u, v)` is obtained at the vectors `(u0, v0)`
-    as `fespace.integrate(l(u0, v0))`.
-
-    The linear functional is formed by partial application of `funs` to the
-    given multilinear form. In particular, a single element of `funs` must be
-    a placeholder, represented by a `ScalarNodalQFunction` with nodal values
-    as `None`. This placeholder is designated as the argument of the linear
-    functional which is mapped to the scalar integral.
-
-    For example, we can compute the local covector representation `b` of the
-    linear functional `u ↦ L(f, u)`.
-
-    ```python
-      b_local = fespace.local_covector(l, f)
-      b = fespace.mesh.scatter(b_local)
-    ```
+    Sums element quadrature contributions locally and, when the mesh is
+    partitioned, all-reduces via ``lax.psum`` across ``self.mesh.axis_name``
+    (yielding a replicated scalar compatible with ``check_vma=True``). Also
+    supports direct top-level invocation on a sharded ``FiniteElementSpace`` for
+    analytic coordinate callables and direct ``NodalQFunction`` instances; for
+    composed integrands capturing a sharded ``NodalQFunction`` (e.g.
+    ``div(u)`` or ``lambda x: u(x) ** 2``), call ``integrate`` inside
+    ``mesh.jit``.
 
     Args:
-      form: A multilinear form.
-      funs: A sequence of q-functions on the underlying mesh, each of which
-        represent vectors belonging to a finite element space.
+      f: Scalar-valued ``QFunction`` to integrate.
 
     Returns:
-      Local covector corresponding to the linear functional.
+      Scalar ``jax.Array`` (replicated ``PartitionSpec()`` when called on a
+      sharded ``FiniteElementSpace``) holding the global domain integral.
+
+    Raises:
+      ValueError: If ``f`` does not evaluate to scalars at quadrature points.
     """
-    def _is_input(f):
-      return isinstance(f, NodalQFunction) and f.u_local is None
-
-    if sum(_is_input(f) for f in funs) != 1:
-      raise ValueError('Exactly one `QFunction` must be a nodal function and '
-                       'have `None` as nodal values')
-
-    def _integrate_fn(v):
-      replace_dual = (
-          lambda f: dataclasses.replace(f, u_local=v) if _is_input(f) else f
+    if self.mesh.has_partition_dim():
+      rep_spec = sharding.PartitionSpec()
+      if isinstance(f, NodalQFunction):
+        if f.u_local is None:
+          raise ValueError(
+              'Cannot integrate a placeholder NodalQFunction with u_local=None.'
+          )
+        template = f
+        return self.mesh.jit(
+            lambda fes, u_loc: fes.integrate(
+                dataclasses.replace(template, fespace=fes, u_local=u_loc)
+            ),
+            out_specs=rep_spec,
+        )(self, f.u_local)
+      return self.mesh.jit(lambda fes: fes.integrate(f), out_specs=rep_spec)(
+          self
       )
-      funlist = list(map(replace_dual, funs))
-      return self.integrate(form(*funlist))
 
-    value_shape = [f.value_shape for f in funs if _is_input(f)][0]
-    # compute the linear transpose of the function u ↦ integrate(form(u, ...))
-    primal = jax.core.ShapedArray(
-        shape=(
-            (self.num_elements, self.mesh.num_nodes_per_element) + value_shape),
-        dtype=self.jacdets.dtype)
-    return jax.linear_transpose(_integrate_fn, primal)(1.)[0]
+    return self.mesh.maybe_psum(self.integrate_local(f))
+
+  def local_covector(self, form: Form, funs: Sequence[QFunction]) -> jax.Array:
+    """Assembles the element-local dual vector of a partially applied ``form``.
+
+    Evaluates the transpose of the linear map
+    ``v_local |-> integrate_local(form(..., v_local, ...))`` using
+    ``jax.linear_transpose``, where the single placeholder ``NodalQFunction`` in
+    ``funs`` with ``u_local is None`` designates the test-function slot. Apply
+    ``mesh.exchange(mesh.scatter(b_local))`` to assemble the continuous global
+    covector in local view.
+
+    Example::
+
+      def mass_form(u: QFunction, v: QFunction) -> QFunction:
+        return lambda x: u(x) * v(x)
+
+      b_local = fespace.local_covector(
+          mass_form, (fespace.scalar_function(f_local),
+                      fespace.scalar_function(None))
+      )
+
+    Args:
+      form: Multilinear ``Form`` linear in the placeholder argument.
+      funs: Sequence of ``QFunction`` arguments to ``form``, containing exactly
+        one ``NodalQFunction`` with ``u_local is None``.
+
+    Returns:
+      ``jax.Array`` of shape
+      ``(num_elements, num_nodes_per_element, *value_shape)`` and dtype
+      ``self.jacdets.dtype`` containing the element-local covector.
+
+    Raises:
+      ValueError: If called on a top-level sharded ``FiniteElementSpace``
+        outside ``mesh.jit`` / ``jax.shard_map``, or if ``funs`` does not
+        contain exactly one ``NodalQFunction`` with ``u_local is None``.
+    """
+    if self.mesh.has_partition_dim():
+      raise ValueError(
+          'local_covector operates on unpartitioned or per-partition'
+          ' FiniteElementSpace instances; invoke it inside `mesh.jit(...)`.'
+      )
+    placeholders = [
+        fn
+        for fn in funs
+        if isinstance(fn, NodalQFunction) and fn.u_local is None
+    ]
+    if len(placeholders) != 1:
+      raise ValueError(
+          'Exactly one `QFunction` in `funs` must be a `NodalQFunction` with'
+          f' `u_local=None`; found {len(placeholders)}.'
+      )
+    placeholder = placeholders[0]
+
+    def _integrate_fn(v_local: jax.Array) -> jax.Array:
+      bound_funs: list[QFunction] = []
+      for fn in funs:
+        if fn is placeholder:
+          bound_funs.append(dataclasses.replace(fn, u_local=v_local))
+        elif isinstance(fn, NodalQFunction) and fn.u_local is not None:
+          bound_funs.append(
+              dataclasses.replace(
+                  fn, u_local=vma.ensure_matching_vma(fn.u_local, v_local)
+              )
+          )
+        else:
+          bound_funs.append(fn)
+      return self.integrate_local(form(*bound_funs))
+
+    primal_shape = (
+        self.num_elements,
+        self.mesh.num_nodes_per_element,
+    ) + placeholder.value_shape
+    init_axes = vma.union_varying_axes(
+        self.jacdets,
+        self.invjacs,
+        self.quad_coords,
+        *[
+            fn.u_local
+            for fn in funs
+            if isinstance(fn, NodalQFunction) and fn.u_local is not None
+        ],
+    )
+
+    def _make_primal(axes: frozenset[Any]) -> jax.core.AbstractValue:
+      scalar = vma.ensure_varying(jnp.ones((), dtype=self.jacdets.dtype), axes)
+      return jax.typeof(jnp.broadcast_to(scalar, primal_shape))
+
+    primal = _make_primal(init_axes)
+    extra_manual = (
+        frozenset(sharding.get_abstract_mesh().manual_axes) - init_axes
+    )
+    try:
+      out_aval = jax.eval_shape(_integrate_fn, primal)
+    except ValueError as exc:
+      # Under `jax.auto_pcast(False)`, an analytic q-function in `form` may
+      # close over a tracer varying along an extra manual axis not present in
+      # `init_axes`; probe minimal extensions before falling back to all axes.
+      if not extra_manual:
+        raise
+      resolved_aval: jax.ShapeDtypeStruct | None = None
+      ordered_extra = tuple(
+          sorted(extra_manual, key=lambda ax: (type(ax).__qualname__, repr(ax)))
+      )
+      candidates = [
+          *(init_axes | {ax} for ax in ordered_extra),
+          init_axes | extra_manual,
+      ]
+      for cand_axes in candidates:
+        cand_primal = _make_primal(cand_axes)
+        try:
+          resolved_aval = jax.eval_shape(_integrate_fn, cand_primal)
+          primal = cand_primal
+          init_axes = cand_axes
+          break
+        except ValueError:
+          continue
+      if resolved_aval is None:
+        raise exc
+      out_aval = resolved_aval
+
+    out_axes = vma.varying_axes(out_aval)
+    if out_axes - init_axes:
+      upgraded = init_axes | out_axes
+      primal = _make_primal(upgraded)
+      out_aval = jax.eval_shape(_integrate_fn, primal)
+      out_axes = vma.varying_axes(out_aval)
+    cotangent = vma.ensure_varying(jnp.ones((), dtype=out_aval.dtype), out_axes)
+    (covector,) = jax.linear_transpose(_integrate_fn, primal)(cotangent)
+    return covector
