@@ -12,42 +12,87 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Partitions a mesh using metis for distributed computations."""
+"""METIS-based unstructured graph partitioning for distributed ``Premesh``es."""
 
 import networkx as nx
+import numpy as np
 import pymetis
+from swirl_fem.core import gather_scatter
 from swirl_fem.core.premesh import Premesh
 
 
-def partition(premesh: Premesh, num_partitions: int) -> Premesh:
-  """Returns a partitioned premesh with each element assigned to one partition.
+def partition(
+    premesh: Premesh,
+    num_partitions: int,
+    *,
+    include_periodic: bool = False,
+) -> Premesh:
+  """Assigns each element of ``premesh`` to one of ``num_partitions`` domains.
 
-  The `partitions` array associates an integer in [0, num_partitions) with
-  each element. The underlying partitioning algorithm of pymetis approximately
-  minimizes the edge cut of the graph defined by edges of shared nodes between
-  elements, with each edge havign equal weight. Note that we do not consider
-  periodic connections for defining edges.
-
-  TODO: Consider exposing balance factor (`ufactor`) options from pymetis in
-  case partition imbalance becomes an issue, particularly for large meshes.
+  Builds the unweighted element dual graph (connecting two elements whenever
+  they share at least one node, optionally identifying periodic partner nodes
+  when ``include_periodic=True``) and calls ``pymetis.part_graph`` to
+  approximately minimize edge cut. Returns a new ``Premesh`` with ``partitions``
+  stored as a 1D ``int32`` ``np.ndarray`` ready for ``Premesh.finalize``.
 
   Args:
-    premesh: The premesh to be partitioned.
-    num_partitions: The desired number of partitions.
+    premesh: ``Premesh`` whose elements are to be partitioned.
+    num_partitions: Desired positive number of partitions (must not exceed
+      ``premesh.num_elements``).
+    include_periodic: If ``True`` and ``premesh.periodic_links`` is set,
+      collapses periodically linked nodes when forming the dual graph so
+      periodic boundary couplings are accounted for in the edge cut. Defaults to
+      ``False``.
 
   Returns:
-    A premesh with the associated partition ids of each element.
+    Copy of ``premesh`` with ``partitions`` of shape ``(num_elements,)`` and
+    dtype ``int32`` taking values in ``[0, num_partitions)``.
+
+  Raises:
+    ValueError: If ``num_partitions < 1`` or
+      ``num_partitions > premesh.num_elements``.
   """
+  if num_partitions < 1:
+    raise ValueError(
+        f'num_partitions must be at least 1; got {num_partitions}.'
+    )
+  if num_partitions > premesh.num_elements:
+    raise ValueError(
+        f'num_partitions ({num_partitions}) cannot exceed num_elements'
+        f' ({premesh.num_elements}).'
+    )
+  if num_partitions == 1:
+    return premesh.replace(
+        partitions=np.zeros((premesh.num_elements,), dtype=np.int32)
+    )
 
-  g = nx.Graph()
-  for elem_idx, elem in enumerate(premesh.elements):
-    g.add_edges_from((elem_idx, premesh.num_elements + i) for i in elem)
+  elems = premesh.elements
+  if include_periodic and premesh.periodic_links is not None:
+    elems = gather_scatter.get_unique_node_indices(
+        elems.ravel(), periodic_links=premesh.periodic_links
+    ).reshape(elems.shape)
 
-  adjlist = {}
-  for source in range(premesh.num_elements):
-    paths = nx.single_source_shortest_path_length(g, source, cutoff=2)
-    adjlist[source] = [t for t, distance in paths.items() if distance == 2]
-  # Partition the graph into `num_partitions` parts
-  _, partitions = pymetis.part_graph(num_partitions, adjacency=adjlist)
+  bipartite: nx.Graph = nx.Graph()
+  num_elements = premesh.num_elements
+  bipartite.add_nodes_from(range(num_elements))
+  for elem_idx, elem in enumerate(elems.tolist()):
+    bipartite.add_edges_from(
+        (elem_idx, num_elements + int(node_id)) for node_id in elem
+    )
 
-  return premesh.replace(partitions=partitions)  # pyrefly: ignore[missing-attribute]
+  adjacency: list[list[int]] = []
+  for source in range(num_elements):
+    paths = nx.single_source_shortest_path_length(bipartite, source, cutoff=2)
+    adjacency.append(
+        [target for target, distance in paths.items() if distance == 2]
+    )
+
+  if not any(adjacency):
+    # METIS aborts (SIGABRT) on edgeless dual graphs; assign balanced blocks.
+    raw_partitions = (
+        np.arange(num_elements, dtype=np.int64) * num_partitions
+    ) // num_elements
+    return premesh.replace(partitions=raw_partitions.astype(np.int32))
+
+  _, raw_partitions = pymetis.part_graph(num_partitions, adjacency=adjacency)
+  return premesh.replace(partitions=np.asarray(raw_partitions, dtype=np.int32))

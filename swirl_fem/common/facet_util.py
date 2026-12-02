@@ -12,132 +12,126 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Utility functions for manipulating n-dimensional elements and their facets.
+r"""Utilities for indexing and orienting facets of ``n``-dimensional hypercubes.
 
-We consider quadrilateral or hexahedral n-dimensional elements (n-dimensional
-cubes in general). An n-dimensional element has 2ⁿ vertices and (k - 1)ⁿ
-interior nodes, where k is the element order.
-
-We partition facets of an n-dimensional cube according to the facet dimensions.
-An n-dimensional cube contains 3ⁿ facets. Specifically, we can partition all
-nodes into the interior nodes of the facets. There are:
-  (k + 1)ⁿ = ((k - 1) + 2)ⁿ nodes
-           = (k - 1)ⁿ interior nodes
-             + (2n) (k - 1)ⁿ⁻¹ interior nodes on 2n (n-1)-dimensional "faces"
-             + ...
-             + 2ⁿ vertices
-
-Each of these 3ⁿ facets can be canonically identified by an n-tuple. The ith
-element of the tuple specifies whether we take the 'first' vertex, the 'last'
-vertex or the `k - 1` interior nodes along the ith axis. Indeed if using the
-encoding t ∊ {-1, 0, 1}ⁿ, with "-1" for first, "0" for inner", and "1" for
-last, then t is geometrically the center of the facet of the reference element
-[-1, 1]ⁿ.
+An order-``k`` tensor-product hypercube element has :math:`(k + 1)^n` nodes
+partitioned disjointly into the interiors of its :math:`3^n` facets (vertices,
+edges, faces, ..., cell interior). Each facet is uniquely identified by an
+``n``-tuple of ``FacetDimType`` entries specifying whether axis ``i`` selects
+the ``FIRST`` endpoint (``0``), the ``LAST`` endpoint (``-1``), or the ``INNER``
+nodes (``1..-2`` for the open facet interior, or ``:`` for the closed facet).
 """
 
-from collections.abc import Iterable
+from collections.abc import Mapping, Sequence
 import enum
 import itertools
+
 import more_itertools
 import numpy as np
 
 
 @enum.unique
 class FacetDimType(enum.Enum):
-  """Category of nodes included in a facet along a dimension."""
+  """Node selection along one axis of a tensor-product hypercube facet."""
+
   FIRST = 'first'
   LAST = 'last'
   INNER = 'inner'
 
 
-def slice_from_facet_type(facet_type: tuple[FacetDimType],
-                          interior_nodes_only: bool):
-  """Returns slice extracting the given facet from a tensor-product element.
-
-  Given an index array `e` of shape `[k + 1, k + 1, ... (n times), k + 1]`
-  containing the node indices of an element of order `k`, this function returns
-  a slice `s` such that `e[s]` denotes the nodes forming a particular facet of
-  the element. The facet is denoted by the signature `facet_type`.
-
-  If `interior_nodes_only` is true, then for `INNER` facet dims, we return the
-  slice corresponding only to the interior nodes in the facet, otherwise all
-  the nodes of the facet are included.
+def slice_from_facet_type(
+    facet_type: Sequence[FacetDimType], interior_nodes_only: bool
+) -> tuple[int | slice, ...]:
+  """Builds an indexing tuple extracting ``facet_type`` from an element array.
 
   Args:
-    facet_type: The signature of the facet.
-    interior_nodes_only: Whether to restrict to interior nodes only.
+    facet_type: Sequence of length ``ndim`` specifying the facet category along
+      each element axis.
+    interior_nodes_only: If ``True``, maps ``FacetDimType.INNER`` to ``slice(1,
+      -1)`` (strictly interior facet nodes); otherwise maps it to
+      ``slice(None)`` (all nodes along that axis).
+
+  Returns:
+    Tuple of ``int`` and ``slice`` indices suitable for indexing an
+    ``ndim``-dimensional tensor-product node array of shape
+    ``(k + 1,) * ndim``.
   """
-  mapping = {
+  inner_slice = slice(1, -1) if interior_nodes_only else slice(None)
+  mapping: dict[FacetDimType, int | slice] = {
       FacetDimType.FIRST: 0,
       FacetDimType.LAST: -1,
-      FacetDimType.INNER: slice(1, -1) if interior_nodes_only else slice(None)
+      FacetDimType.INNER: inner_slice,
   }
-  return tuple(map(lambda t: mapping[t], facet_type))
+  return tuple(mapping[dim_type] for dim_type in facet_type)
 
 
 def get_facet_types(
     ndim: int, facet_ndim: int | None = None
-) -> Iterable[tuple[FacetDimType]]:
-  """Returns iterable representing facets of a `ndim`-dimensional element.
+) -> Sequence[tuple[FacetDimType, ...]]:
+  """Enumerates facet signatures of an ``ndim``-dimensional hypercube.
 
   Args:
-    ndim: The dimension of the element.
-    facet_ndim: The dimension of the facets of the element. If not None, returns
-      only the facets of this dimension, otherwise, returns all facets.
-  """
-  facets = list(itertools.product(list(FacetDimType), repeat=ndim))
-  if facet_ndim is None:
-    return facets  # pyrefly: ignore[bad-return]
-
-  return [f for f in facets if f.count(FacetDimType.INNER) == facet_ndim]  # pyrefly: ignore[bad-return]
-
-
-def get_orderings_mapping(ndim: int, num_points_1d: int):
-  """Returns a mapping from facet signatures to permutation describing it.
-
-  A d-dimensional element can be represented as different tensor-product
-  orderings of nodes within a mesh, when it appears as a facet of a larger
-  element. For instance, consider the following elements:
-               2 -- 5 -- 8
-    1 -- 3     |    |    |
-    |    |     1 -- 4 -- 7
-    0 -- 2     |    |    |
-               0 -- 3 -- 6
-
-  The first order element can be represent by either of the node sequences
-  `[0, 1, 2, 3]` or `[2, 3, 0, 1]`, or `[1, 3, 0, 2]` (among others).
-  Corresponding orders of the 2nd order element are:
-  `[0, 1, 2, 3, 4, 5, 6, 7, 8]`, `[6, 7, 8, 3, 4, 5, 0, 1, 2]` and
-  `[2, 5, 8, 1, 4, 7, 0, 3, 6].
-
-  In general, there could be 2^d * d! different orderings since the axes
-  can appear in any order, and each axis can be independently reversed.
-
-  This function returns a mapping from orderings of the primary nodes (of the
-  element in the first order mesh) to the corresponding ordering of the higher
-  order mesh. For instance in the above example `[2, 3, 0, 1]` would map to
-  `[6, 7, 8, 3, 4, 5, 0, 1, 2]`.
-
-  Args:
-    ndim: The dimension of the element.
-    num_points_1d: The number of points along each axes of the tensor-product
-      elemenet (this is the order of the element plus 1).
+    ndim: Non-negative dimension of the reference hypercube.
+    facet_ndim: Optional sub-facet dimension in ``[0, ndim]``. If ``None``,
+      returns all ``3 ** ndim`` facets; otherwise returns only facets containing
+      exactly ``facet_ndim`` occurrences of ``FacetDimType.INNER``.
 
   Returns:
-    A mapping from permutations of {0, ..., 2^ndim - 1} representing possible
-    orderings of a first order `ndim`-dimensional element, to the corresponding
-    orderings of a `num_points_1d - 1` order element of the same dimension.
+    Sequence of ``ndim``-tuples of ``FacetDimType``.
+
+  Raises:
+    ValueError: If ``ndim < 0`` or if ``facet_ndim`` is outside ``[0, ndim]``.
   """
-  source_elem = np.arange(2 ** ndim, dtype=np.int32).reshape([2] * ndim)
-  target_elem = np.arange(num_points_1d ** ndim, dtype=np.int32).reshape(
-      [num_points_1d] * ndim)
-  # Iterate through all possible orientations of `ndim`-dimensional facets and
-  # map the source facet to the corresponding permutation of the target facet.
-  orderings = {}
+  if ndim < 0:
+    raise ValueError(f'ndim must be non-negative; got {ndim}.')
+  if facet_ndim is not None and not 0 <= facet_ndim <= ndim:
+    raise ValueError(
+        f'facet_ndim must be in [0, {ndim}] when specified; got {facet_ndim}.'
+    )
+  facets = list(itertools.product(tuple(FacetDimType), repeat=ndim))
+  if facet_ndim is None:
+    return facets
+  return [f for f in facets if f.count(FacetDimType.INNER) == facet_ndim]
+
+
+def get_orderings_mapping(
+    ndim: int, num_points_1d: int
+) -> Mapping[tuple[int, ...], np.ndarray]:
+  """Maps first-order hypercube orientations to high-order node permutations.
+
+  An ``ndim``-dimensional hypercube facet admits ``2 ** ndim * ndim!``
+  axis-permutation and axis-reversal symmetries. Given any such orientation of
+  the first-order vertices ``{0, ..., 2 ** ndim - 1}``, the returned mapping
+  provides the corresponding 1D permutation of the ``num_points_1d ** ndim``
+  lexicographically ordered high-order nodes.
+
+  Args:
+    ndim: Positive dimension of the facet.
+    num_points_1d: Non-negative number of nodes per axis of the target facet.
+
+  Returns:
+    Mapping from first-order vertex-index tuples of length ``2 ** ndim`` to 1D
+    ``int32`` ``np.ndarray`` permutation indices of length
+    ``num_points_1d ** ndim``.
+
+  Raises:
+    ValueError: If ``ndim < 1`` or ``num_points_1d < 0``.
+  """
+  if ndim < 1:
+    raise ValueError(f'ndim must be at least 1; got {ndim}.')
+  if num_points_1d < 0:
+    raise ValueError(
+        f'num_points_1d must be non-negative; got {num_points_1d}.'
+    )
+  source_elem = np.arange(2**ndim, dtype=np.int32).reshape((2,) * ndim)
+  target_elem = np.arange(num_points_1d**ndim, dtype=np.int32).reshape(
+      (num_points_1d,) * ndim
+  )
+  orderings: dict[tuple[int, ...], np.ndarray] = {}
   for perm in itertools.permutations(range(ndim)):
     for axes in more_itertools.powerset(range(ndim)):
       ordered_source = np.flip(source_elem.transpose(perm), axes)
       ordered_target = np.flip(target_elem.transpose(perm), axes)
-      orderings[tuple(ordered_source.flatten().tolist())] = (
-          ordered_target.flatten())
+      key = tuple(int(v) for v in ordered_source.ravel().tolist())
+      orderings[key] = ordered_target.reshape(-1).copy()
   return orderings
