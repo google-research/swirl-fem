@@ -483,10 +483,10 @@ class StokesSEM:
 
   def vorticity(self, u: jax.Array) -> jax.Array:
     """Compute the vorticity of a velocity field."""
-    u = self.velocity.vspace.vector_function(self.velocity.gather(u))
+    u_qfn = self.velocity.vspace.vector_function(self.velocity.gather(u))
 
     def _vorticity(x: jax.Array):
-      grad_ux = grad(u)(x)  # pyrefly: ignore[bad-argument-type]
+      grad_ux = grad(u_qfn)(x)
       return grad_ux[1, 0] - grad_ux[0, 1]
 
     vort_local = self.velocity.vspace._evaluate(_vorticity)  # pylint: disable=protected-access
