@@ -12,280 +12,441 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Tests for gather, scatter, and distributed/periodic exchange."""
+
 import collections
-from functools import partial  # pylint: disable=g-importing-member
-import os
+import functools
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jax
-import jax.extend
+from jax import sharding
 import jax.numpy as jnp
 import numpy as np
+from swirl_fem.communication import set_test_device_count
+from swirl_fem.communication.jit_distributed import device_put_sharded
+from swirl_fem.communication.jit_distributed import jit_distributed
+from swirl_fem.communication.jit_distributed import make_mesh
 from swirl_fem.core import gather_scatter
 
+_NUM_DEVICES = 4
 
-def set_host_platform_device_count(num_devices: int):
-  """Sets XLA flags for `num_devices` and returns a closure for undoing it."""
-  # Forked from jax.test_util
-  prev_xla_flags = os.getenv('XLA_FLAGS')
-  flags_str = prev_xla_flags or ''
-  # Don't override user-specified device count, or other XLA flags.
-  if 'xla_force_host_platform_device_count' not in flags_str:
-    os.environ['XLA_FLAGS'] = (
-        flags_str + f' --xla_force_host_platform_device_count={num_devices}'
+
+def setUpModule() -> None:
+  set_test_device_count.set_host_platform_device_count(_NUM_DEVICES)
+
+
+class GatherScatterTest(parameterized.TestCase):
+
+  def test_exchange_noop(self) -> None:
+    node_indices = np.arange(3, dtype=np.int32)
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        node_indices
     )
-  # Clear any cached backends so new CPU backend will pick up the env var.
-  jax.extend.backend.get_backend.cache_clear()
-  def undo():
-    if prev_xla_flags is None:
-      del os.environ['XLA_FLAGS']
-    else:
-      os.environ['XLA_FLAGS'] = prev_xla_flags
-    jax.extend.backend.get_backend.cache_clear()
-  return undo
-
-
-class GatherScatterTest(absltest.TestCase):
-
-  def test_exchange_noop(self):
-    # a 1d mesh with 3 nodes without any nodes to exchange
-    num_nodes = 3
-    node_indices = np.arange(num_nodes, dtype=np.int32)
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(node_indices))
-
-    # There's nothing to exchange.
+    self.assertIsNotNone(unique_indices)
+    assert unique_indices is not None
     self.assertEqual(gather_indices.dtype, np.int32)
     self.assertEqual(gather_indices.shape, (0,))
     self.assertEqual(unique_indices.shape, (0,))
-    self.assertSequenceAlmostEqual(
-        jnp.arange(3.),
+    np.testing.assert_allclose(
+        np.arange(3.0),
         gather_scatter.exchange(
-            u=jnp.arange(3.),
-            gather_indices=gather_indices, unique_indices=unique_indices,
+            u=jnp.arange(3.0),
+            gather_indices=gather_indices,
+            unique_indices=unique_indices,
         ),
     )
 
-  def test_exchange_periodic(self):
-    # a 1d mesh with 3 nodes with node 0 and 2 connected via a periodic link
-    num_nodes = 3
-    node_indices = np.arange(num_nodes, dtype=np.int32)
+  @parameterized.parameters(jnp.int32, jnp.int64, jnp.float32, jnp.float64)
+  def test_exchange_periodic_preserves_dtype(self, dtype: jnp.dtype) -> None:
+    node_indices = np.arange(3, dtype=np.int32)
     unique_node_indices = gather_scatter.get_unique_node_indices(
-        node_indices, periodic_links=np.array([[[0], [2]]]))
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(unique_node_indices))
-
-    # We have two participating nodes.
+        node_indices, periodic_links=np.array([[[0], [2]]], dtype=np.int32)
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        unique_node_indices
+    )
+    self.assertIsNotNone(unique_indices)
+    assert unique_indices is not None
     self.assertEqual(gather_indices.dtype, np.int32)
     self.assertEqual(gather_indices.shape, (2,))
     self.assertEqual(unique_indices.shape, (2,))
-    # two boundary nodes get summed up
-    self.assertSequenceAlmostEqual(
-        jnp.array([4., 2., 4.]),
-        gather_scatter.exchange(
-            u=jnp.array([1., 2., 3.]),
-            gather_indices=gather_indices, unique_indices=unique_indices,
-        ),
+    out = gather_scatter.exchange(
+        u=jnp.array([1, 2, 3], dtype=dtype),
+        gather_indices=gather_indices,
+        unique_indices=unique_indices,
     )
+    self.assertEqual(out.dtype, dtype)
+    np.testing.assert_array_equal(out, np.array([4, 2, 4], dtype=dtype))
 
-  def test_doubly_periodic(self):
-    # create a 2d mesh with 4 elements and 9 nodes arranged as follows
-    #   0 -- 1 -- 2
-    #   |    |    |
-    #   3 -- 4 -- 5
-    #   |    |    |
-    #   6 -- 7 -- 8
+  def test_doubly_periodic(self) -> None:
     num_nodes = 9
     node_indices = np.arange(num_nodes, dtype=np.int32)
-    # There are 4 links for each of the facets along each axis.
-    periodic_links = np.array([
-        [[0, 1], [6, 7]],
-        [[1, 2], [7, 8]],
-        [[0, 3], [2, 5]],
-        [[3, 6], [5, 8]],
-    ], dtype=np.int32)
-
+    periodic_links = np.array(
+        [
+            [[0, 1], [6, 7]],
+            [[1, 2], [7, 8]],
+            [[0, 3], [2, 5]],
+            [[3, 6], [5, 8]],
+        ],
+        dtype=np.int32,
+    )
     unique_node_indices = gather_scatter.get_unique_node_indices(
-        node_indices, periodic_links)
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(unique_node_indices))
-
-    # local indices have all distinct elements. All but one nodes participate
-    # in the periodic exchange. So it should have `num_nodes - 1` indices.
+        node_indices, periodic_links
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        unique_node_indices
+    )
+    assert unique_indices is not None
     self.assertCountEqual(
-        collections.Counter(gather_indices).values(), [1] * (num_nodes - 1))
-    # Make sure that the unique_indices has 1 value repeated 4 times and
-    # 2 values repeated 2 times (and no other values).
+        collections.Counter(gather_indices.tolist()).values(),
+        [1] * (num_nodes - 1),
+    )
     self.assertCountEqual(
-        collections.Counter(unique_indices).values(), [4, 2, 2])
-
-    # Four corners get the same value. The middle edge nodes sum up two nodes,
-    # and the middle node remains unchanged.
-    self.assertSequenceAlmostEqual(
-        jnp.array([16., 8., 16., 8., 4., 8., 16., 8., 16.]),
+        collections.Counter(unique_indices.tolist()).values(), [4, 2, 2]
+    )
+    np.testing.assert_allclose(
+        np.array([16.0, 8.0, 16.0, 8.0, 4.0, 8.0, 16.0, 8.0, 16.0]),
         gather_scatter.exchange(
             u=jnp.arange(9.0),
-            gather_indices=gather_indices, unique_indices=unique_indices,
+            gather_indices=gather_indices,
+            unique_indices=unique_indices,
         ),
     )
 
+  def test_scatter_masks_sentinel_and_preserves_dtype(self) -> None:
+    u = jnp.array([[1.0, 2.0], [3.0, 99.0]], dtype=jnp.float32)
+    indices = jnp.array([[0, 1], [1, -1]], dtype=jnp.int32)
+    out = gather_scatter.scatter(u, indices, num_nodes=3)
+    self.assertEqual(out.dtype, jnp.float32)
+    np.testing.assert_allclose(out, np.array([1.0, 5.0, 0.0], dtype=np.float32))
 
-class GatherScatterPartitionedTest(absltest.TestCase):
+  def test_gather_sentinel_never_reads_index_zero_under_debug_nans(
+      self,
+  ) -> None:
+    raw = np.array([np.nan, 2.0, 3.0], dtype=np.float32)
+    u = jax.device_put(raw)
+    idx = jnp.array([1, gather_scatter.SENTINEL, 2], dtype=jnp.int32)
+    with jax.debug_nans(True):
+      out = gather_scatter.gather(u, idx, fill_value=0.0)
+      grad_u = jax.grad(
+          lambda arr: jnp.sum(
+              jnp.square(gather_scatter.gather(arr, idx, fill_value=0.0))
+          )
+      )(u)
+    np.testing.assert_allclose(
+        np.asarray(out), np.array([2.0, 0.0, 3.0], dtype=np.float32)
+    )
+    np.testing.assert_allclose(
+        np.asarray(grad_u), np.array([0.0, 4.0, 6.0], dtype=np.float32)
+    )
 
-  def setUp(self):
-    super().setUp()
-    self.cleanup = set_host_platform_device_count(4)
 
-  def tearDown(self):
-    self.cleanup()
-    super().tearDown()
+class GatherScatterPartitionedTest(parameterized.TestCase):
 
-  def test_gather_indices(self):
-    # Create a 1D mesh with 8 elements (9 nodes) partitioned into 4 cores.
-    node_indices = np.array([[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]],
-                            dtype=np.int32)
+  def _run_exchange(
+      self,
+      u: np.ndarray,
+      gather_indices: np.ndarray,
+      unique_indices: np.ndarray | None,
+      *,
+      axis_type: sharding.AxisType = sharding.AxisType.Auto,
+  ) -> jax.Array:
+    self.assertGreaterEqual(jax.device_count(), _NUM_DEVICES)
+    mesh = make_mesh((_NUM_DEVICES,), ('i',), axis_types=(axis_type,))
+    part = sharding.NamedSharding(mesh, sharding.PartitionSpec('i'))
+    u_sharded = device_put_sharded(u, part)
+    g_sharded = device_put_sharded(gather_indices, part)
+    uniq_tuple = (
+        None
+        if unique_indices is None
+        else tuple(int(v) for v in unique_indices.tolist())
+    )
+    exchange_fn = jit_distributed(
+        functools.partial(
+            gather_scatter.exchange,
+            unique_indices=uniq_tuple,
+            axis_name='i',
+        ),
+        mesh,
+        'i',
+    )
+    out = exchange_fn(u_sharded, g_sharded)
+    self.assertTrue(out.sharding.is_equivalent_to(part, out.ndim))
+    self.assertEqual(out.dtype, u.dtype)
+    return out
 
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(node_indices))
-
-    # local indices need to exchange 3 node indices: (2, 4, 6)
-    # which correspond to local indices 2 or 0 in different partitions.
-    expected_gather_indices = np.array(
-        [[2, -1, -1], [0, 2, -1], [-1, 0, 2], [-1, -1, 0]], dtype=np.int32)
-    np.testing.assert_array_equal(gather_indices, expected_gather_indices)
+  def test_gather_indices(self) -> None:
+    node_indices = np.array(
+        [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]], dtype=np.int32
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        node_indices
+    )
+    expected = np.array(
+        [[2, -1, -1], [0, 2, -1], [-1, 0, 2], [-1, -1, 0]], dtype=np.int32
+    )
+    np.testing.assert_array_equal(gather_indices, expected)
     self.assertIsNone(unique_indices)
 
-  def test_exchange(self):
-    # Create a 1D mesh with 8 elements (9 nodes) partitioned into 4 cores.
-    node_indices = np.array([[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]],
-                            dtype=np.int32)
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(node_indices))
+  @parameterized.named_parameters(
+      ('auto', sharding.AxisType.Auto),
+      ('explicit', sharding.AxisType.Explicit),
+  )
+  def test_exchange(self, axis_type: sharding.AxisType) -> None:
+    node_indices = np.array(
+        [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]], dtype=np.int32
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        node_indices
+    )
+    u = np.arange(12, dtype=np.float32).reshape((4, 3))
+    u_exchanged = self._run_exchange(
+        u, gather_indices, unique_indices, axis_type=axis_type
+    )
+    expected = np.array(
+        [[0, 1, 5], [5, 4, 11], [11, 7, 17], [17, 10, 11]], dtype=np.float32
+    )
+    np.testing.assert_array_equal(np.asarray(u_exchanged), expected)
 
-    # Create nodal values which need to be exchanged. The values are partitioned
-    # into four cores in the same way as the mesh.
-    u = jnp.arange(12.).reshape((4, 3)).astype(jnp.float32)
-    # Actually place it on the 4 devices.
-    u = jax.pmap(lambda x: x)(u)
-
-    exchange_fn = partial(gather_scatter.exchange,
-                          unique_indices=unique_indices, axis_name='i')
-
-    u_exchanged = jax.pmap(exchange_fn, axis_name='i')(u, gather_indices)
-    expected_u_exchanged = np.array(
-        [[0, 1, 5], [5, 4, 11], [11, 7, 17], [17, 10, 11]], dtype=np.float32)
-    np.testing.assert_array_equal(u_exchanged, expected_u_exchanged)
-
-  def test_gather_indices_periodic(self):
-    # Create a 1D mesh with 8 elements (9 nodes) partitioned into 4 cores.
-    node_indices = np.array([[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]],
-                            dtype=np.int32)
-    # Dedup the node indices by taking into account periodicity between nodes
-    # 0 and 8.
+  def test_gather_indices_periodic(self) -> None:
+    node_indices = np.array(
+        [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]], dtype=np.int32
+    )
     node_indices = gather_scatter.get_unique_node_indices(
-        node_indices, periodic_links=np.array([[[0], [8]]]))
-
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(node_indices))
-
-    # local indices need to exchange 4 node indices: (0, 2, 4, 6)
-    # which correspond to local indices 2 or 0 in different partitions.
-    expected_gather_indices = np.array(
+        node_indices, periodic_links=np.array([[[0], [8]]], dtype=np.int32)
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        node_indices
+    )
+    expected = np.array(
         [[0, 2, -1, -1], [-1, 0, 2, -1], [-1, -1, 0, 2], [2, -1, -1, 0]],
-        dtype=np.int32)
-    np.testing.assert_array_equal(gather_indices, expected_gather_indices)
+        dtype=np.int32,
+    )
+    np.testing.assert_array_equal(gather_indices, expected)
     self.assertIsNone(unique_indices)
 
-  def test_exchange_periodic(self):
-    # Create a 1D mesh with 8 elements (9 nodes) partitioned into 4 cores.
-    node_indices = np.array([[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]],
-                            dtype=np.int32)
-    # Dedup the node indices by taking into account periodicity between nodes
-    # 0 and 8.
+  def test_exchange_periodic(self) -> None:
+    node_indices = np.array(
+        [[0, 1, 2], [2, 3, 4], [4, 5, 6], [6, 7, 8]], dtype=np.int32
+    )
     node_indices = gather_scatter.get_unique_node_indices(
-        node_indices, periodic_links=np.array([[[0], [8]]]))
+        node_indices, periodic_links=np.array([[[0], [8]]], dtype=np.int32)
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        node_indices
+    )
+    u = np.arange(12, dtype=np.float32).reshape((4, 3))
+    u_exchanged = self._run_exchange(u, gather_indices, unique_indices)
+    expected = np.array(
+        [[11, 1, 5], [5, 4, 11], [11, 7, 17], [17, 10, 11]], dtype=np.float32
+    )
+    np.testing.assert_array_equal(np.asarray(u_exchanged), expected)
 
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(node_indices))
-
-    # Create nodal values which need to be exchanged. The values are partitioned
-    # into four cores in the same way as the mesh.
-    u = jnp.arange(12.).reshape((4, 3)).astype(jnp.float32)
-    # Actually place it on the 4 devices.
-    u = jax.pmap(lambda x: x)(u)
-
-    exchange_fn = partial(gather_scatter.exchange,
-                          unique_indices=unique_indices, axis_name='i')
-
-    u_exchanged = jax.pmap(exchange_fn, axis_name='i')(u, gather_indices)
-    expected_u_exchanged = np.array(
-        [[11, 1, 5], [5, 4, 11], [11, 7, 17], [17, 10, 11]], dtype=np.float32)
-    np.testing.assert_array_equal(u_exchanged, expected_u_exchanged)
-
-  def test_exchange_doubly_periodic(self):
-    # Create a 2D mesh with 4 elements partitioned into 4 cores, with one
-    # element per core.
-    #   0 -- 1 -- 2
-    #   |    |    |
-    #   3 -- 4 -- 5
-    #   |    |    |
-    #   6 -- 7 -- 8
+  def test_exchange_doubly_periodic(self) -> None:
     node_indices = np.array(
         [[0, 1, 3, 4], [1, 2, 4, 5], [3, 4, 6, 7], [4, 5, 7, 8]],
-        dtype=np.int32)
-    # There are 4 links for each of the facets along each axis.
-    periodic_links = np.array([
-        [[0, 1], [6, 7]],
-        [[1, 2], [7, 8]],
-        [[0, 3], [2, 5]],
-        [[3, 6], [5, 8]],
-    ], dtype=np.int32)
-
-    # Dedup the node indices by taking into account periodicity
+        dtype=np.int32,
+    )
+    periodic_links = np.array(
+        [
+            [[0, 1], [6, 7]],
+            [[1, 2], [7, 8]],
+            [[0, 3], [2, 5]],
+            [[3, 6], [5, 8]],
+        ],
+        dtype=np.int32,
+    )
     node_indices = gather_scatter.get_unique_node_indices(
-        node_indices, periodic_links=periodic_links)
-    gather_indices, unique_indices = (
-        gather_scatter.get_exchange_indices(node_indices))
+        node_indices, periodic_links=periodic_links
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        node_indices
+    )
+    self.assertIsNone(unique_indices)
+    u = np.ones((4, 4), dtype=np.float32)
+    u_exchanged = self._run_exchange(u, gather_indices, unique_indices)
+    np.testing.assert_array_equal(np.asarray(u_exchanged), 4.0 * u)
 
-    # Create nodal values which need to be exchanged. The values are partitioned
-    # into four cores in the same way as the mesh.
-    u = jnp.ones((4, 4)).astype(jnp.float32)
-    # Actually place it on the 4 devices.
-    u = jax.pmap(lambda x: x)(u)
-
-    exchange_fn = partial(gather_scatter.exchange,
-                          unique_indices=unique_indices, axis_name='i')
-
-    u_exchanged = jax.pmap(exchange_fn, axis_name='i')(u, gather_indices)
-    # due to symmetry, each global node receives a '1' value from its four local
-    # node values
-    expected_u_exchanged = 4 * u
-    np.testing.assert_array_equal(u_exchanged, expected_u_exchanged)
-
-  def test_within_partition_periodicity_not_implemented(self):
-    # Create a 2D mesh with 4 elements partitioned into 4 cores, with one
-    # element per core.
+  @parameterized.named_parameters(
+      ('auto', sharding.AxisType.Auto),
+      ('explicit', sharding.AxisType.Explicit),
+  )
+  def test_exchange_combined_intra_and_inter_partition_periodicity(
+      self, axis_type: sharding.AxisType
+  ) -> None:
+    # 1x4 strip of 2D quads across 4 partitions, periodic in both y (intra) and
+    # x (inter):
     #   0 -- 1 -- 2 -- 3 -- 4
     #   |    |    |    |    |
     #   5 -- 6 -- 7 -- 8 -- 9
     node_indices = np.array(
         [[0, 1, 5, 6], [1, 2, 6, 7], [2, 3, 7, 8], [3, 4, 8, 9]],
-        dtype=np.int32)
-    # Add 4 links to represent periodicity in the y-direction.
-    periodic_links = np.array([
-        [[0, 1], [5, 6]],
-        [[1, 2], [6, 7]],
-        [[2, 3], [7, 8]],
-        [[3, 4], [8, 9]],
-    ], dtype=np.int32)
-    # Dedup the node indices by taking into account periodicity
-    node_indices = gather_scatter.get_unique_node_indices(
-        node_indices, periodic_links=periodic_links)
+        dtype=np.int32,
+    )
+    periodic_links = np.array(
+        [
+            [[0, 1], [5, 6]],
+            [[1, 2], [6, 7]],
+            [[2, 3], [7, 8]],
+            [[3, 4], [8, 9]],
+            [[0, 5], [4, 9]],
+        ],
+        dtype=np.int32,
+    )
+    canonical = gather_scatter.get_unique_node_indices(
+        node_indices, periodic_links=periodic_links
+    )
+    gather_indices, unique_indices = gather_scatter.get_exchange_indices(
+        canonical
+    )
+    self.assertIsNotNone(unique_indices)
+    assert unique_indices is not None
+    # 4 unique DOFs {0, 1, 2, 3}, each appearing twice inside 2 partitions.
+    self.assertEqual(gather_indices.shape, (4, 8))
+    self.assertEqual(unique_indices.shape, (8,))
 
-    # However, in the partitioned case, two periodic nodes cooccuring in the
-    # same partition is not supported.
-    with self.assertRaisesRegex(NotImplementedError, 'more than once'):
-      gather_scatter.get_exchange_indices(node_indices)
+    u = np.arange(1, 17, dtype=np.float32).reshape((4, 4))
+    u_exchanged = self._run_exchange(
+        u, gather_indices, unique_indices, axis_type=axis_type
+    )
+    # Reference: sum entries sharing the same canonical global DOF.
+    dof_sums: dict[int, float] = collections.defaultdict(float)
+    for dof, val in zip(
+        canonical.ravel().tolist(), u.ravel().tolist(), strict=True
+    ):
+      dof_sums[dof] += val
+    expected = np.vectorize(dof_sums.__getitem__, otypes=[np.float32])(
+        canonical
+    )
+    np.testing.assert_allclose(np.asarray(u_exchanged), expected)
+
+  @parameterized.named_parameters(
+      ('auto', sharding.AxisType.Auto),
+      ('explicit', sharding.AxisType.Explicit),
+  )
+  def test_gather_scatter_exchange_no_auto_pcast_and_nan_slot0(
+      self, axis_type: sharding.AxisType
+  ) -> None:
+    self.assertGreaterEqual(jax.device_count(), _NUM_DEVICES)
+    mesh = make_mesh((_NUM_DEVICES,), ('i',), axis_types=(axis_type,))
+    part = sharding.NamedSharding(mesh, sharding.PartitionSpec('i'))
+    node_indices = np.array(
+        [[0, 1, 2], [9, 2, 4], [10, 4, 6], [11, 6, 8]], dtype=np.int32
+    )
+    gather_indices, _ = gather_scatter.get_exchange_indices(node_indices)
+    # Ranks 1..3 have SENTINEL in gather slot 0 and NaN in unshared u[p, 0].
+    u_np = np.array(
+        [
+            [1.0, 2.0, 3.0],
+            [np.nan, 4.0, 5.0],
+            [np.nan, 6.0, 7.0],
+            [np.nan, 8.0, 9.0],
+        ],
+        dtype=np.float32,
+    )
+    elems_np = np.array([[1, 2], [1, -1], [1, 2], [-1, 1]], dtype=np.int32)
+    u_sh = device_put_sharded(u_np, part)
+    g_sh = device_put_sharded(gather_indices, part)
+    e_sh = device_put_sharded(elems_np, part)
+
+    def local_ops(
+        u: jax.Array, g: jax.Array, e: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+      gathered = gather_scatter.gather(u, e, fill_value=0.0)
+      scattered = gather_scatter.scatter(gathered, e, num_nodes=3)
+      exchanged = gather_scatter.exchange(scattered, g, axis_name='i')
+      return gathered, exchanged
+
+    with set_test_device_count.disable_auto_pcast(), jax.debug_nans(True):
+      fn = jit_distributed(local_ops, mesh, 'i')
+      got_g, got_ex = fn(u_sh, g_sh, e_sh)
+    self.assertTrue(bool(np.all(np.isfinite(np.asarray(got_g)))))
+    self.assertTrue(bool(np.all(np.isfinite(np.asarray(got_ex)))))
+    np.testing.assert_allclose(
+        np.asarray(got_ex)[0], np.array([0.0, 2.0, 7.0], dtype=np.float32)
+    )
+
+    # Out-of-bounds and negative indices drop identically in unmapped & sharded.
+    vals = device_put_sharded(
+        np.broadcast_to(
+            np.array([10.0, 5.0, 20.0, 30.0], dtype=np.float32), (4, 4)
+        ),
+        part,
+    )
+    oob_idx = device_put_sharded(
+        np.broadcast_to(np.array([-1, 1, 99, -2], dtype=np.int32), (4, 4)), part
+    )
+    with set_test_device_count.disable_auto_pcast():
+      sh_sc = jit_distributed(
+          lambda v, idx: gather_scatter.scatter(v, idx, num_nodes=3), mesh, 'i'
+      )(vals, oob_idx)
+    unmapped_sc = gather_scatter.scatter(
+        np.asarray(vals)[0], np.asarray(oob_idx)[0], num_nodes=3
+    )
+    np.testing.assert_allclose(np.asarray(sh_sc)[0], [0.0, 5.0, 0.0])
+    np.testing.assert_allclose(np.asarray(unmapped_sc), [0.0, 5.0, 0.0])
+
+  def test_gather_scatter_adjoint_identity_and_vjp_duality(self) -> None:
+    num_nodes = 7
+    indices = jnp.array(
+        [[0, 2, 2, gather_scatter.SENTINEL], [5, 1, 0, 6]], dtype=jnp.int32
+    )
+    rng = np.random.default_rng(7)
+    u = jnp.asarray(rng.standard_normal(num_nodes))
+    v = jnp.asarray(rng.standard_normal(indices.shape))
+
+    lhs = jnp.vdot(gather_scatter.gather(u, indices, fill_value=0.0), v)
+    rhs = jnp.vdot(u, gather_scatter.scatter(v, indices, num_nodes=num_nodes))
+    tol = 1e-13 if jax.config.jax_enable_x64 else 1e-5
+    np.testing.assert_allclose(lhs, rhs, atol=tol)
+
+    # Reverse-mode VJP of gather equals scatter, and VJP of scatter equals
+    # zero-filled gather.
+    _, gather_vjp = jax.vjp(
+        lambda arr: gather_scatter.gather(arr, indices, fill_value=0.0), u
+    )
+    (adj_v,) = gather_vjp(v)
+    np.testing.assert_allclose(
+        adj_v,
+        gather_scatter.scatter(v, indices, num_nodes=num_nodes),
+        atol=tol,
+    )
+    _, scatter_vjp = jax.vjp(
+        lambda arr: gather_scatter.scatter(arr, indices, num_nodes=num_nodes), v
+    )
+    (adj_u,) = scatter_vjp(u)
+    np.testing.assert_allclose(
+        adj_u,
+        gather_scatter.gather(u, indices, fill_value=0.0),
+        atol=tol,
+    )
+
+  def test_exchange_symmetry_and_validation_guards(self) -> None:
+    node_indices = np.array([0, 1, 2, 0, 3, 1, 0], dtype=np.int32)
+    g_idx, u_idx = gather_scatter.get_exchange_indices(node_indices)
+    rng = np.random.default_rng(11)
+    u = jnp.asarray(rng.standard_normal(len(node_indices)))
+    v = jnp.asarray(rng.standard_normal(len(node_indices)))
+
+    qu = gather_scatter.exchange(u, g_idx, unique_indices=u_idx)
+    qv = gather_scatter.exchange(v, g_idx, unique_indices=u_idx)
+    np.testing.assert_allclose(jnp.vdot(qu, v), jnp.vdot(u, qv), atol=1e-13)
+
+    with self.assertRaisesRegex(ValueError, 'rank-1'):
+      gather_scatter.exchange(jnp.ones((2, 2)), g_idx)
+    with self.assertRaisesRegex(ValueError, 'SENTINEL'):
+      gather_scatter.exchange(u, np.array([len(node_indices)], dtype=np.int32))
+    with self.assertRaisesRegex(ValueError, 'non-negative'):
+      gather_scatter.exchange(
+          u,
+          np.array([0, 1], dtype=np.int32),
+          unique_indices=np.array([0, -1], dtype=np.int32),
+      )
+    with self.assertRaisesRegex(ValueError, 'num_partitions'):
+      gather_scatter.group_by_partitions(
+          np.array([0, 2], dtype=np.int32), num_partitions=2
+      )
 
 
 if __name__ == '__main__':
