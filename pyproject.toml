@@ -1,0 +1,78 @@
+[project]
+name = "swirl_fem"
+description = "Differentiable finite and spectral element simulations in JAX."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+authors = [
+  {name = "The Swirl-FEM Authors", email = "no-reply@google.com"},
+]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "License :: OSI Approved :: Apache Software License",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Mathematics",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+keywords = [
+  "finite element method",
+  "spectral element method",
+  "fluid dynamics",
+  "differentiable simulation",
+  "jax",
+]
+dependencies = [
+  "jax>=0.9.0",
+  "more-itertools",
+  "networkx",
+  "numpy",
+  "scipy",
+]
+dynamic = ["version"]
+
+[project.urls]
+homepage = "https://github.com/google-research/swirl-fem"
+repository = "https://github.com/google-research/swirl-fem"
+
+[project.optional-dependencies]
+io = [
+  "etils[epath]",
+  "meshio",
+]
+partition = [
+  "pymetis",
+]
+sde = [
+  "flax>=0.12.8",
+]
+flax = [
+  "flax>=0.12.8",
+]
+dev = [
+  "absl-py",
+  "etils[epath]",
+  "flax>=0.12.8",
+  "meshio",
+  "pyink",
+  "pylint>=2.6.0",
+  "pymetis",
+  "pytest",
+  "pytest-xdist",
+]
+
+[tool.pyink]
+line-length = 80
+preview = true
+pyink-indentation = 2
+pyink-use-majority-quotes = true
+
+[build-system]
+requires = ["flit_core >=3.8,<4"]
+build-backend = "flit_core.buildapi"
+
+[tool.flit.sdist]
+exclude = [
+  "**/conftest.py",
+  "**/*_test.py",
+]
