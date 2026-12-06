@@ -12,434 +12,596 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Utilities for gather/scatter between local and global indices.
+r"""Gather, scatter, and direct-stiffness exchange across elements & partitions.
 
-We define operators for implementing the global-to-local map Q, expressed
-as the matrix product uₚ = Qu. Q is a boolean matrix which takes global, unique
-indices of dofs to the (possibly multiply-defined) local indices. We usually
-apply the composed map QQᵀ to 'stay' in the local view.  See [1, 2] for more
-details.
+Implements the global-to-local continuity operator :math:`u_p = Q u` and its
+direct-stiffness summation :math:`Q Q^T` [1, 2] for meshes with arbitrary
+combinations of periodic boundary links and multi-device domain partitioning.
 
-The global-to-local mapping needs to handle periodic links and domain
-partitioning into multiple cores. We decompose the map Q = vstack(I, QₗQₚ),
-where the identity matrix I captures global indices mapping to
-singularly-defined local indices, and QₗQₚ has at least two non-zeros per row.
+The map decomposes as :math:`Q = \mathrm{vstack}(I, Q_p Q_l)`, where :math:`I`
+acts on uniquely owned interior degrees of freedom (DOFs), :math:`Q_p` (encoded
+by ``gather_indices``) routes participating DOFs between partition-local buffers
+and the shared exchange vector, and :math:`Q_l` (encoded by ``unique_indices``)
+consolidates multiple intra-partition copies of the same global DOF arising from
+periodic identifications.
 
-Qₚ ('p' for 'partition') maps global nodes to partition-local nodes -- it
-handles both the shared dofs due to partitioning and inter-partition
-periodicity. Qₗ ('l' for 'local') handles the intra-partition periodicity. We
-explain the two maps in more detail below.
+### Unpartitioned periodicity
 
-We use the input arrays `node_indices` and `periodic_links` to construct Qₚ
-and Qₗ. The array `node_indices` has the same shape as uₚ and contains the
-unique global index of nodes without accounting for periodicity links. The array
-`periodic_links` is shaped `(num_facets, 2, num_nodes_per_facets)` and contains
-parallel arrays of global node indices which share a periodic link. That is, for
-every `i` and `j` the pairs of global node indices `periodic_links[i,0,j]` and
-`periodic_links[i,1,j]` are mapped to the same dof.
+For a single partition, ``node_indices`` has shape ``(num_nodes,)`` and stores
+each node's canonical global DOF after merging periodic equivalence classes.
+Every DOF occurring at least twice is assigned a dense rank in
+``[0, num_exchange_dofs)``; ``gather_indices`` lists participating local node
+positions and ``unique_indices`` gives their dense DOF ranks.
 
-### Intra-partition periodicity
+### Partitioned sharing and periodicity
 
-Qₗ maps globally unique degrees of freedom to multiple nodes when these nodes
-share a periodicity link and lie in the same partition. The boolean matrix Qₗ is
-encoded by the array `unique_indices`. The `i`th row of Qₗ is the `k`th
-standard basis vector eₖ (0-indexed) if `unique_indices[i] == k`.
+For ``P`` partitions, ``node_indices`` has shape ``(P, num_local_nodes)`` with
+``SENTINEL == -1`` padding uneven partitions. Every global DOF :math:`g_r`
+appearing at least twice across all partitions receives multiplicity
+:math:`m_r = \max_p \#\{i : \text{node\_indices}[p, i] = g_r\}` columns in
+``gather_indices`` (filled with ``SENTINEL`` where a partition owns fewer than
+:math:`m_r` copies). When all :math:`m_r = 1` (no intra-partition periodicity),
+``unique_indices`` is ``None`` and ``gather_indices`` has shape
+``(P, num_exchange_dofs)``. When any :math:`m_r > 1` (combined intra- and
+inter-partition periodicity, e.g. 1D slab decompositions of doubly periodic
+domains), ``unique_indices`` has length :math:`\sum_r m_r` so local periodic
+copies are reduced to ``num_exchange_dofs`` entries before ``lax.psum`` across
+``axis_name`` and expanded back to all participating local positions.
 
-For example, consider the following single-partition configuration of two
-elements. Here, undeduped node_indices = `[0, 1, 2, 3, 4, 5]` and
-`periodic_links = [[[0, 1], [4, 5]]]` indicating that the facets `[0, 1]` and
-`[4, 5]` have a periodic link such that `0` and `1` are connected to `4` and `5`
-respectively. The deduped (globally unique node indices) and the undeduped
-node indices are as follows:
-
-       node indices                      undeduped node indices
-  (deduped using periodicity)    (not taking periodicity into account)
-
-       1 -- 3 -- 1                           1 -- 3 -- 5
-       |    |    |                           |    |    |
-       0 -- 2 -- 0                           0 -- 2 -- 4
-
-Here, we would have `unique_indices = [0, 1, 2, 3, 0, 1]` indicating the
-mapping Qₗ = vstack(e₀; e₁; e₂; e₃; e₀; e₁). Since we have a single partition,
-the map Qₚ is simply the identity map.
-
-### Domain partitioning
-
-In the case of domain-partitioning, we additionally use Qₚ to map from the
-global dofs to the multiply-defined dofs due to shared nodes between partitions.
-The boolean matrix Qₚ is encoded by the array `gather_indices`, which is
-shaped `(number of global dofs)` in the unpartitioned case, and
-`(number of partitions, number of global dofs)` in the partitioned case. The
-`Rp + i`th row of Qₚ contains the `k`th standard basis vector eₖ (0-indexed)
-if `gather_indices[p, k] == i` where R is the number of nodes per partition.
-For the partitions which do not contain the `k`th global dof, we have the
-sentinel value `gather_indices[p, k] == -1`.
-
-Consider an example where three elements distributed in two different
-partitions, where the first partition contains two elements.
-Here, `node_indices = [[0, 1, 2, 3, 4, 5], [4, 5, 0, 1, -1, -1]]` indicating
-that the `p`th partition's local node index `i` corresponds to the global node
-index `node_indices[p, i]` (where sentinel `-1` values are used to fill up
-missing nodes).
-
-     global node indices       global node indices      local node indices
-                                  (partitioned)            (partitioned)
-      1 -- 3 -- 5 -- 1        1 -- 3 -- 5  5 -- 1       1 -- 3 -- 5  1 -- 3
-      |    |    |    |        |    |    |  |    |       |    |    |  |    |
-      0 -- 2 -- 4 -- 0        0 -- 2 -- 4  4 -- 0       0 -- 2 -- 4  0 -- 2
-
-Since the global node indices {0, 1, 4, 5} are to be exchanged, the shared-only
-index set contains 4 indices, renumbered to {0, 1, 2, 3}.
-
-Here, we would have `gather_indices = [[0, 1, 4, 5], [2, 3, 0, 1]]` indicating
-that Qₚ is the following mapping:
-    partition 0: (0→0, 1→1, 2→4, 3→5);    partition 1: (0→2, 1→3, 2→0, 3→1)
-from (shared-only) global indices to partition-local node indices. Since there
-is no intra-partition periodicity, Qₗ is the identity map.
-
-### References
-  1. Fischer, P., Kerkemeier, S., Min, M., Lan, Y.H., Phillips, M., Rathnayake,
-     T., Merzari, E., Tomboulides, A., Karakus, A., Chalmers, N. and Warburton,
-     T., 2022. NekRS, a GPU-accelerated spectral element Navier–Stokes solver.
-     Parallel Computing, 114, p.102982.
-  2. Deville, M.O., Fischer, P.F. and Mund, E.H., 2002. High-order methods for
-     incompressible fluid flow (Vol. 9). Cambridge university press.
+References:
+  [1] Fischer, P., Kerkemeier, S., Min, M., Lan, Y. H., Phillips, M.,
+      Rathnayake, T., Merzari, E., Tomboulides, A., Karakus, A., Chalmers, N.,
+      & Warburton, T. (2022). NekRS, a GPU-accelerated spectral element
+      Navier-Stokes solver. Parallel Computing, 114, 102982.
+  [2] Deville, M. O., Fischer, P. F., & Mund, E. H. (2002). High-order methods
+      for incompressible fluid flow (Vol. 9). Cambridge University Press.
 """
+
+from __future__ import annotations
+
 import collections
+from collections.abc import Hashable, Sequence
+from typing import TypeAlias
 
 import jax
 from jax import lax
 import jax.numpy as jnp
+from jax.typing import ArrayLike
 import networkx as nx
 import numpy as np
+from swirl_fem.communication import vma
 
+AxisName: TypeAlias = Hashable
 
-# A dummy index variable used to denote missing entries.
+# Sentinel index marking padded / non-participating entries.
 SENTINEL = -1
 
 
-def gather(u, indices, fill_value=SENTINEL):
-  """Gather u from indices while masking out sentinel values."""
-  if u.ndim != 1:
-    raise ValueError(f'Expecting a rank-1 array. Got {u.shape}')
-  mask = indices != SENTINEL
-  q_u = u[indices]
-  return jnp.where(mask, q_u, jnp.full_like(q_u, fill_value=fill_value))
+def _safe_index_dtype(idx_dtype: jnp.dtype, oob_index: int) -> jnp.dtype:
+  """Returns an integer dtype representing both ``SENTINEL`` and ``oob``."""
+  info = jnp.iinfo(idx_dtype)
+  if info.min <= SENTINEL and oob_index <= info.max:
+    return idx_dtype
+  return jnp.dtype(jnp.int32 if oob_index <= 2**31 - 1 else jnp.int64)
 
 
-def scatter(u: jax.Array, indices: jax.Array, num_nodes: int) -> jax.Array:
-  assert u.shape == indices.shape, f'Got: {u.shape} v/s {indices.shape}'
-  mask = indices != SENTINEL
-  return jnp.zeros(num_nodes, dtype=u.dtype).at[indices].add(mask * u)
+def gather(
+    u: ArrayLike, indices: ArrayLike, fill_value: ArrayLike = SENTINEL
+) -> jax.Array:
+  """Gathers entries of 1D array ``u`` at ``indices``, masking ``SENTINEL``.
+
+  Args:
+    u: 1D array of values to gather from.
+    indices: Integer index array of arbitrary shape; positions equal to
+      ``SENTINEL`` (``-1``) are replaced by ``fill_value``.
+    fill_value: Scalar value (cast to ``u.dtype``) placed at ``SENTINEL``
+      positions. Defaults to ``SENTINEL``.
+
+  Returns:
+    ``jax.Array`` with shape ``indices.shape`` and dtype matching ``u``.
+
+  Raises:
+    ValueError: If ``u`` is not rank 1.
+  """
+  u_arr = u if isinstance(u, jax.Array) else jnp.asarray(u)
+  if u_arr.ndim != 1:
+    raise ValueError(f'Expected a rank-1 array; got shape {u_arr.shape!r}.')
+  idx_arr = indices if isinstance(indices, jax.Array) else jnp.asarray(indices)
+  axes = vma.union_varying_axes(u_arr, idx_arr, fill_value)
+  fill_v = vma.ensure_varying(jnp.asarray(fill_value, dtype=u_arr.dtype), axes)
+  length = u_arr.shape[0]
+  if length == 0:
+    return jnp.broadcast_to(fill_v, idx_arr.shape)
+  idx_dtype = _safe_index_dtype(idx_arr.dtype, length)
+  u_v = vma.ensure_varying(u_arr, axes)
+  idx_cast = (
+      idx_arr if idx_arr.dtype == idx_dtype else idx_arr.astype(idx_dtype)
+  )
+  idx_v = vma.ensure_varying(idx_cast, axes)
+  sentinel = vma.ensure_varying(jnp.asarray(SENTINEL, dtype=idx_dtype), axes)
+  zero_idx = vma.ensure_varying(jnp.zeros((), dtype=idx_dtype), axes)
+  oob = vma.ensure_varying(jnp.asarray(length, dtype=idx_dtype), axes)
+  is_sentinel = idx_v == sentinel
+  wrapped = jnp.where(idx_v < zero_idx, idx_v + oob, idx_v)
+  in_bounds = (~is_sentinel) & (wrapped >= zero_idx) & (wrapped < oob)
+  safe_indices = jnp.where(in_bounds, wrapped, oob)
+  if not axes:
+    gathered = u_v.at[safe_indices].get(mode='fill', fill_value=0)
+    return jnp.where(in_bounds, gathered, fill_v)
+  padded = lax.concatenate((u_v, fill_v[jnp.newaxis]), dimension=0)
+  return padded.at[safe_indices].get(mode='promise_in_bounds')
+
+
+def scatter(u: ArrayLike, indices: ArrayLike, num_nodes: int) -> jax.Array:
+  """Scatter-adds entries of ``u`` into a 1D array of length ``num_nodes``.
+
+  Entries whose corresponding index equals ``SENTINEL`` (``-1``) are ignored.
+
+  Args:
+    u: Array of elemental values to accumulate.
+    indices: Integer index array with the same shape as ``u`` mapping each entry
+      to a destination node in ``[0, num_nodes)`` or ``SENTINEL``.
+    num_nodes: Non-negative length of the output nodal array.
+
+  Returns:
+    1D ``jax.Array`` of shape ``(num_nodes,)`` and dtype matching ``u``.
+
+  Raises:
+    ValueError: If ``u`` and ``indices`` have different shapes or if
+      ``num_nodes < 0``.
+  """
+  u_arr = u if isinstance(u, jax.Array) else jnp.asarray(u)
+  idx_arr = indices if isinstance(indices, jax.Array) else jnp.asarray(indices)
+  if u_arr.shape != idx_arr.shape:
+    raise ValueError(
+        f'Expected u and indices to share shape; got {u_arr.shape!r} vs'
+        f' {idx_arr.shape!r}.'
+    )
+  if num_nodes < 0:
+    raise ValueError(f'num_nodes must be non-negative; got {num_nodes}.')
+  axes = vma.union_varying_axes(u_arr, idx_arr)
+  base = vma.ensure_varying(jnp.zeros((num_nodes,), dtype=u_arr.dtype), axes)
+  if num_nodes == 0 or u_arr.size == 0:
+    return base
+  idx_dtype = _safe_index_dtype(idx_arr.dtype, num_nodes)
+  u_v = vma.ensure_varying(u_arr, axes)
+  idx_v = vma.ensure_varying(idx_arr.astype(idx_dtype), axes)
+  zero_idx = vma.ensure_varying(jnp.zeros((), dtype=idx_dtype), axes)
+  oob = vma.ensure_varying(jnp.asarray(num_nodes, dtype=idx_dtype), axes)
+  mask = (idx_v >= zero_idx) & (idx_v < oob)
+  safe_indices = jnp.where(mask, idx_v, oob)
+  zero_u = vma.ensure_varying(jnp.zeros(u_arr.shape, dtype=u_arr.dtype), axes)
+  masked_u = vma.safe_where(mask, u_v, zero_u)
+  if not axes:
+    return base.at[safe_indices].add(masked_u, mode='drop')
+  padded_base = vma.ensure_varying(
+      jnp.zeros((num_nodes + 1,), dtype=u_arr.dtype), axes
+  )
+  out = padded_base.at[safe_indices].add(masked_u, mode='promise_in_bounds')
+  if jnp.issubdtype(u_arr.dtype, jnp.inexact):
+    return vma.slice_prefix_1d(out, num_nodes)
+  return out[:num_nodes]
 
 
 def get_unique_node_indices(
     node_indices: np.ndarray, periodic_links: np.ndarray | None
 ) -> np.ndarray:
-  """Returns deduped global node indices after accounting for periodic links.
+  """Deduplicates global node indices using periodic facet identifications.
+
+  Connected components of periodically linked nodes are collapsed to their
+  minimum global node index. ``SENTINEL`` entries are preserved unchanged.
 
   Args:
-    node_indices: The unique node indices in each partition. If unpartitioned,
-      then this is just arange(number of nodes). Has the same shape as the
-      local nodal values uₚ, that is, shape `(num_nodes,)` or `(num_partitions,
-      num_local_nodes)` in the unpartitioned and partitioned cases respectively.
-    periodic_links: Specifies the periodic connections between nodes. See the
-      specific format in the docstring at the top of this file. Shaped
-      `(num_facets, 2, num_nodes_per_facets)`.
+    node_indices: Integer array of shape ``(num_nodes,)`` (unpartitioned) or
+      ``(num_partitions, num_local_nodes)`` (partitioned) giving global node
+      indices prior to periodic identification.
+    periodic_links: Optional integer array of shape ``(num_facets, 2,
+      num_nodes_per_facet)`` pairing periodically identified facet nodes. If
+      ``None`` or empty, ``node_indices`` is returned as an ``int32`` array
+      without modification.
+
+  Returns:
+    ``np.ndarray`` of dtype ``int32`` and shape ``node_indices.shape`` holding
+    canonical global DOF indices.
   """
-  if periodic_links is None or len(periodic_links) == 0:  # pylint: disable=g-explicit-length-test
-    return node_indices
+  indices = np.asarray(node_indices, dtype=np.int32)
+  if periodic_links is None or periodic_links.size == 0 or indices.size == 0:
+    return indices
 
-  # Create a mapping from connected periodic nodes to a unique representative
   periodic_mapping = _get_periodic_mapping(periodic_links)
+  if not periodic_mapping:
+    return indices
 
-  # Map each index in node_indices to its unique representative
-  def _replace(idx):
-    return periodic_mapping[idx] if idx in periodic_mapping else idx
+  flat = indices.ravel()
+  mapped = np.fromiter(
+      (periodic_mapping.get(int(idx), int(idx)) for idx in flat),
+      dtype=np.int32,
+      count=flat.size,
+  )
+  return mapped.reshape(indices.shape)
 
-  return np.vectorize(_replace)(node_indices)
 
-
-# TODO(anudhyan): Add a ExchangeIndices structure which encapsulates the
-# `gather_indices` and `unique_indices`, and change the utility functions to
-# accept and return instances of ExchangeIndices.
 def get_exchange_indices(
     node_indices: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-  """Returns auxiliary exchange arrays `gather_indices` and `unique_indices`.
+  """Computes ``(gather_indices, unique_indices)`` for ``exchange``.
+
+  Supports unpartitioned meshes (rank 1) and partitioned meshes (rank 2) with
+  inter-partition shared nodes, inter-partition periodic links, intra-partition
+  periodic links, and uneven ``SENTINEL`` padding.
 
   Args:
-    node_indices: The unique node indices in each partition. Has the same shape
-      as the local nodal values uₚ, that is, shape `(num_nodes,)` or
-      `(num_partitions, num_local_nodes)` in the unpartitioned and partitioned
-      cases respectively.
+    node_indices: Integer array of canonical global DOF indices with shape
+      ``(num_nodes,)`` (unpartitioned) or ``(num_partitions, num_local_nodes)``
+      (partitioned).
 
   Returns:
-    A tuple `(gather_indices, unique_indices)` used for exchanging nodal values
-    for periodicity or shared nodes between partitions.
+    Tuple ``(gather_indices, unique_indices)`` of ``int32`` ``np.ndarray``s. In
+    the partitioned case without intra-partition periodicity,
+    ``unique_indices`` is ``None``.
+
+  Raises:
+    ValueError: If ``node_indices.ndim`` is not 1 or 2.
   """
-  if node_indices.ndim not in (1, 2):
-    raise ValueError('node_indices must have ndim 1 or 2. Got '
-                     f'{node_indices.ndim}')
-  if node_indices.ndim == 2:
-    return _get_exchange_indices_partitioned(node_indices)
-  return _get_exchange_indices_unpartitioned(node_indices)
+  indices = np.asarray(node_indices, dtype=np.int32)
+  if indices.ndim not in (1, 2):
+    raise ValueError(f'node_indices must have ndim 1 or 2; got {indices.ndim}.')
+  if indices.ndim == 2:
+    return _get_exchange_indices_partitioned(indices)
+  return _get_exchange_indices_unpartitioned(indices)
 
 
 def exchange(
     u: jax.Array,
-    gather_indices: jax.Array | None,
-    unique_indices: np.ndarray | None = None,
-    axis_name: str | None = None,
+    gather_indices: ArrayLike | None,
+    unique_indices: np.ndarray | Sequence[int] | None = None,
+    axis_name: AxisName | None = None,
 ) -> jax.Array:
-  """Exchanges node values for periodicity or shared nodes among partitions.
+  """Applies direct-stiffness summation :math:`Q Q^T(u)` across shared nodes.
 
-  Applies the map QQᵀ(u), where Q is the global-to-local map from unique dofs
-  to the partition-local node indices. See the explanation at the top of this
-  file.
+  Sums contributions at all periodic and inter-partition shared DOFs while
+  preserving ``u.dtype`` and leaving ``SENTINEL``-padded node slots untouched.
 
-  If `u` is partitioned, then this function must be `pmap`-ped across the nodal
-  values and the axis_name must be non-empty. The 'replicated-view' of `u` has
-  shape `(num_partitions, num_local_nodes)` but inside the `pmap` we see the
-  shape `(num_local_nodes,)`. Similarly, `gather_indices` is also partitioned
-  and pmapped across. Since `unique_indices` is same across all partitions,
-  it's a static value (numpy array) and not partitioned or pmapped across.
+  When ``axis_name`` is not ``None``, this function executes inside a mapped
+  context over ``axis_name`` (such as ``jax.shard_map(..., check_vma=True)`` or
+  ``Mesh.jit``), where ``u`` has per-partition shape ``(num_local_nodes,)`` and
+  ``gather_indices`` has per-partition shape ``(num_gather_slots,)``.
+  ``unique_indices`` is identical across partitions and held as concrete static
+  metadata.
 
   Args:
-    u: Array to be exchanged. Should have shape `(num_nodes,)`.
-    gather_indices: The gather indices corresponding to the exchange operation.
-      Shaped `(num_gather_dofs,)` where `num_gather_dofs` is the number of
-      participating dofs in Qₚ.
-    unique_indices: The unique indices corresponding to the exchange
-      operation. This array has shape `(num_gather_dofs)`.
-    axis_name: The axis along which `u` is partitioned. If unpartitioned, this
-      should be None.
+    u: 1D ``jax.Array`` of nodal values with shape ``(num_nodes,)``.
+    gather_indices: Optional 1D integer array of local node positions (with
+      ``SENTINEL`` for non-owned slots). If ``None`` or empty, returns ``u``
+      unchanged.
+    unique_indices: Optional static 1D sequence or ``np.ndarray`` of dense
+      exchange DOF ranks in ``[0, num_unique_dofs)`` handling intra-partition
+      periodicity. If ``None``, each slot in ``gather_indices`` already maps to
+      a distinct global DOF.
+    axis_name: Optional hashable mesh axis name for inter-partition
+      ``lax.psum``. If ``None``, performs a single-partition exchange.
 
   Returns:
-    QQᵀ(u); the nodal values after the exchange.
+    1D ``jax.Array`` of shape ``u.shape`` and dtype ``u.dtype`` containing
+    :math:`Q Q^T(u)`.
   """
-  if gather_indices is None or not gather_indices.size:
+  if u.ndim != 1:
+    raise ValueError(f'Expected rank-1 u in exchange; got shape {u.shape!r}.')
+  if gather_indices is None:
+    return u
+  if not isinstance(gather_indices, jax.core.Tracer):
+    raw_g = np.asarray(gather_indices)
+    if raw_g.ndim != 1:
+      raise ValueError(f'gather_indices must be 1D; got shape {raw_g.shape!r}.')
+    if not np.issubdtype(raw_g.dtype, np.integer):
+      raise ValueError(
+          f'gather_indices must have integer dtype; got {raw_g.dtype}.'
+      )
+    if raw_g.size > 0 and u.shape[0] > 0:
+      g_min = int(raw_g.min())
+      g_max = int(raw_g.max())
+      if g_min < SENTINEL or g_max >= u.shape[0]:
+        raise ValueError(
+            'gather_indices entries must be SENTINEL (-1) or in'
+            f' [0, {u.shape[0]}); got range [{g_min}, {g_max}].'
+        )
+  gather_idx = jnp.asarray(gather_indices)
+  if gather_idx.ndim != 1:
+    raise ValueError(
+        f'gather_indices must be 1D; got shape {gather_idx.shape!r}.'
+    )
+  if not jnp.issubdtype(gather_idx.dtype, jnp.integer):
+    raise ValueError(
+        f'gather_indices must have integer dtype; got {gather_idx.dtype}.'
+    )
+  if gather_idx.size == 0 or u.size == 0:
     return u
 
-  # Grab the initial values at the indices which need to be exchanged.
-  # TODO(anudhyan): Use an out-of-bounds index here (maybe UINT_MAX) instead of
-  # the SENTINEL value -1, so the final `Qₚ` step becomes
-  # `u[gather_indices].set(updates, mode='drop')``. At this point, we should be
-  # able to have `unique_indices` be partitioned as set it to the globally
-  # unique index of each gathered index.
-  mask = gather_indices != SENTINEL
-  # Indexing with the sentinel value gets masked out and set to zeros.
-  initial_values = mask * u[gather_indices]
+  axes = vma.union_varying_axes(u, gather_idx)
+  u_v = vma.ensure_varying(u, axes)
+  idx_dtype = _safe_index_dtype(gather_idx.dtype, u.shape[0])
+  gather_v = vma.ensure_varying(gather_idx.astype(idx_dtype), axes)
+  zero_idx = vma.ensure_varying(jnp.zeros((), dtype=idx_dtype), axes)
+  oob = vma.ensure_varying(jnp.asarray(u.shape[0], dtype=idx_dtype), axes)
+  mask = (gather_v >= zero_idx) & (gather_v < oob)
+  safe_gather = jnp.where(mask, gather_v, oob)
+  zero_pad = vma.ensure_varying(jnp.zeros((1,), dtype=u.dtype), axes)
+  padded_u = lax.concatenate((u_v, zero_pad), dimension=0)
+  initial_values = padded_u.at[safe_gather].get(mode='promise_in_bounds')
 
-  # If unique indices are set, further consolidate into a smaller set of
-  # indices.
+  uniq_idx: jax.Array | None = None
   if unique_indices is not None:
-    # The computation is static since `unique_indices` is a numpy array, which
-    # means it's free for subsequent runs of jitted functions.
-    # TODO(anudhyan): Add `num_unique` to the ExchangeInfo struct as metadata
-    # to make this static computation more transparent.
-    num_unique_nodes = 1 + unique_indices.max()
-    updates = jnp.zeros(num_unique_nodes).at[unique_indices].add(initial_values)
+    raw_uniq = np.asarray(unique_indices)
+    if not np.issubdtype(raw_uniq.dtype, np.integer):
+      raise ValueError(
+          f'unique_indices must have integer dtype; got {raw_uniq.dtype}.'
+      )
+    uniq_np = raw_uniq.astype(np.int32, copy=False)
+    if uniq_np.ndim != 1:
+      raise ValueError(
+          f'unique_indices must be 1D; got shape {uniq_np.shape!r}.'
+      )
+    if uniq_np.size == 0:
+      return u
+    if uniq_np.shape != gather_idx.shape:
+      raise ValueError(
+          f'unique_indices shape {uniq_np.shape!r} must match gather_indices'
+          f' shape {gather_idx.shape!r}.'
+      )
+    if int(uniq_np.min()) < 0:
+      raise ValueError(
+          f'unique_indices must be non-negative; got min {int(uniq_np.min())}.'
+      )
+    num_unique_nodes = 1 + int(uniq_np.max())
+    uniq_idx = vma.array_const(uniq_np, jnp.int32, u_v)
+    uniq_base = vma.ensure_varying(
+        jnp.zeros((num_unique_nodes,), dtype=u.dtype), axes
+    )
+    updates = uniq_base.at[uniq_idx].add(
+        initial_values, mode='promise_in_bounds'
+    )
   else:
     updates = initial_values
 
-  # In the partitioned case, sum across all partitions.
   if axis_name is not None:
-    updates = lax.psum(updates, axis_name=axis_name)
+    updates = vma.ensure_varying(lax.psum(updates, axis_name=axis_name), axes)
 
-  # Expand back to the larger set of indices if unique indices were set.
-  if unique_indices is not None:
-    updates = updates[unique_indices]
+  if uniq_idx is not None:
+    updates = updates.at[uniq_idx].get(mode='promise_in_bounds')
 
-  # Add the updates back to the exchange indices.
-  # This is essentially `u.at[gather_indices].set(updates)`, but since
-  # `gather_indices` could contain sentinel values, use `add` instead; as
-  # otherwise the last index would get overwritten. Also, make sure the
-  # corresponding values being added are zero; for instance, `gather_indices[i]`
-  # has a sentinel if the current partition doesn't have the ith global dof.
-  # The mask zeros out these positions as `updates[i]` is generally not zero.
-  return u.at[gather_indices].add(mask * (updates - initial_values))
+  # Non-sentinel entries in `gather_indices` are distinct within each partition,
+  # so adding `updates - initial_values` sets each participating node to its
+  # summed value while leaving sentinel slots unmodified.
+  zeros = vma.ensure_varying(jnp.zeros(gather_idx.shape, dtype=u.dtype), axes)
+  delta = vma.safe_where(mask, updates - initial_values, zeros)
+  if not axes:
+    return u_v.at[safe_gather].add(delta, mode='drop')
+  out = padded_u.at[safe_gather].add(delta, mode='promise_in_bounds')
+  if jnp.issubdtype(u.dtype, jnp.inexact):
+    return vma.slice_prefix_1d(out, u.shape[0])
+  return out[: u.shape[0]]
 
 
 def _get_periodic_mapping(periodic_links: np.ndarray | None) -> dict[int, int]:
-  """Create mapping from connected periodic nodes to a unique representative."""
-  if periodic_links is None:
+  """Maps periodically connected node IDs to each component's minimum ID."""
+  if periodic_links is None or periodic_links.size == 0:
     return {}
 
-  # periodic links is a list of pairs of facets which are periodic. To get the
-  # connection between nodes, we transpose to a list of pairs of nodes.
-  edges = np.transpose(periodic_links, axes=(0, 2, 1)).reshape((-1, 2)).tolist()
-  periodicity_graph = nx.Graph(edges)
+  links = np.asarray(periodic_links, dtype=np.int32)
+  if links.ndim != 3 or links.shape[1] != 2:
+    raise ValueError(
+        'periodic_links must have shape (num_facets, 2, num_nodes_per_facet);'
+        f' got {links.shape!r}.'
+    )
+  edges = np.transpose(links, axes=(0, 2, 1)).reshape((-1, 2)).tolist()
+  periodicity_graph: nx.Graph = nx.Graph(edges)
 
-  # Map each node in a component to a unique representative - the minimum
-  # node index in that component.
-  periodic_mapping = {}
+  periodic_mapping: dict[int, int] = {}
   for component in nx.connected_components(periodicity_graph):
-    representative = min(component)
+    representative = int(min(component))
     for node in component:
-      periodic_mapping[node] = representative
+      periodic_mapping[int(node)] = representative
   return periodic_mapping
 
 
 def _get_exchange_indices_unpartitioned(
     node_indices: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray | None]:
-  """Returns auxiliary exchange arrays for the unpartitioned case."""
-  # Create a frequency table for the set of global node indices
-  assert node_indices.ndim == 1, node_indices.ndim
+) -> tuple[np.ndarray, np.ndarray]:
+  """Computes exchange index arrays for an unpartitioned 1D ``node_indices``."""
   counter = collections.Counter(node_indices.tolist())
+  sorted_shared = sorted(
+      idx for idx, count in counter.items() if idx != SENTINEL and count > 1
+  )
+  exchange_mapping = {idx: rank for rank, idx in enumerate(sorted_shared)}
 
-  # Iterate through the unique nodes (counter.keys()) and add all the frequency
-  # > 1 nodes to be exchanged
-  indices_to_exchange = set()
-  for node_idx, cnt in counter.items():
-    if node_idx != SENTINEL and cnt > 1:
-      indices_to_exchange.add(node_idx)
+  gather_list: list[int] = []
+  unique_list: list[int] = []
+  for pos, idx in enumerate(node_indices.tolist()):
+    rank = exchange_mapping.get(idx)
+    if rank is not None:
+      gather_list.append(pos)
+      unique_list.append(rank)
 
-  # Create a mapping from unique indices to the exchange index; which is just
-  # the corresponding rank (in a sorted array) of the unique indices
-  exchange_mapping = dict(
-      (idx, rank) for rank, idx in enumerate(sorted(indices_to_exchange)))
-
-  # We set gather_indices as the positions of the participating indices, as Qₚ
-  # is simply the identity map on those indices. The corresponding entry in
-  # unique_indices to be the globally unique id of of the local index
-  gather_indices = []
-  unique_indices = []
-  for pos, idx in enumerate(node_indices):
-    if idx in indices_to_exchange:
-      gather_indices.append(pos)
-      unique_indices.append(exchange_mapping[idx])
-
-  return (np.array(gather_indices, dtype=np.int32),
-          np.array(unique_indices, dtype=np.int32))
+  return (
+      np.array(gather_list, dtype=np.int32),
+      np.array(unique_list, dtype=np.int32),
+  )
 
 
 def _get_exchange_indices_partitioned(
-    node_indices: np.ndarray
+    node_indices: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray | None]:
-  """Returns auxiliary exchange arrays for the partitioned case."""
-  assert node_indices.ndim == 2, node_indices.shape
-  num_partitions = len(node_indices)
+  """Computes exchange index arrays for a partitioned 2D ``node_indices``."""
+  num_partitions = node_indices.shape[0]
+  counter = collections.Counter(node_indices.ravel().tolist())
+  sorted_shared = sorted(
+      idx for idx, count in counter.items() if idx != SENTINEL and count > 1
+  )
+  num_shared = len(sorted_shared)
+  if num_shared == 0:
+    return np.empty((num_partitions, 0), dtype=np.int32), None
 
-  # Create a frequency table for the set of global indices
-  counter = collections.Counter(node_indices.flatten().tolist())
+  exchange_mapping = {idx: rank for rank, idx in enumerate(sorted_shared)}
 
-  # Iterate through the unique nodes (counter.keys()) and add all the frequency
-  # > 1 nodes to be exchanged.
-  indices_to_exchange = set()
-  for node_idx, cnt in counter.items():
-    if node_idx != SENTINEL and cnt > 1:
-      indices_to_exchange.add(node_idx)
-
-  # Create a mapping from unique indices to the exchange index; which is just
-  # the corresponding rank (in a sorted array) of the unique indices
-  exchange_mapping = dict(
-      (idx, rank) for rank, idx in enumerate(sorted(indices_to_exchange)))
-
-  gather_indices = np.full(shape=(len(node_indices), len(indices_to_exchange)),
-                           fill_value=SENTINEL)
+  # Collect per-partition local positions for each shared global DOF.
+  per_part_positions: list[dict[int, list[int]]] = [
+      collections.defaultdict(list) for _ in range(num_partitions)
+  ]
+  max_multiplicity = np.ones((num_shared,), dtype=np.int32)
   for partition_idx in range(num_partitions):
-    # Keep track of the node indices seen in this partition.
-    seen = set()
-    for pos, node_idx in enumerate(node_indices[partition_idx]):
-      # skip indices added for padding or those that are not exchanged
-      if node_idx == SENTINEL or node_idx not in indices_to_exchange:
+    part_map = per_part_positions[partition_idx]
+    for pos, node_idx in enumerate(node_indices[partition_idx].tolist()):
+      rank = exchange_mapping.get(node_idx)
+      if rank is None:
         continue
-      # If the same node index occurs more than once we have intra-partition
-      # periodicity, which is currently not supported.
-      if node_idx in seen:
-        raise NotImplementedError(
-            f'Found {node_idx=} occurring more than once in {partition_idx=}')
-      gather_indices[partition_idx, exchange_mapping[node_idx]] = pos
-      seen.add(node_idx)
+      slots = part_map[rank]
+      slots.append(pos)
+      if len(slots) > max_multiplicity[rank]:
+        max_multiplicity[rank] = len(slots)
 
-  unique_indices = None
+  has_intra_periodicity = bool(np.any(max_multiplicity > 1))
+  if not has_intra_periodicity:
+    gather_indices = np.full(
+        shape=(num_partitions, num_shared), fill_value=SENTINEL, dtype=np.int32
+    )
+    for partition_idx, part_map in enumerate(per_part_positions):
+      for rank, slots in part_map.items():
+        gather_indices[partition_idx, rank] = slots[0]
+    return gather_indices, None
+
+  # Allocate `max_multiplicity[rank]` columns per shared global DOF and record
+  # the corresponding dense DOF rank in `unique_indices`.
+  col_offsets = np.zeros((num_shared + 1,), dtype=np.int32)
+  np.cumsum(max_multiplicity, out=col_offsets[1:])
+  total_cols = int(col_offsets[-1])
+  gather_indices = np.full(
+      shape=(num_partitions, total_cols), fill_value=SENTINEL, dtype=np.int32
+  )
+  unique_indices = np.repeat(
+      np.arange(num_shared, dtype=np.int32), max_multiplicity
+  )
+  for partition_idx, part_map in enumerate(per_part_positions):
+    for rank, slots in part_map.items():
+      start = int(col_offsets[rank])
+      for offset, pos in enumerate(slots):
+        gather_indices[partition_idx, start + offset] = pos
+
   return gather_indices, unique_indices
 
 
-def _pad_evenly(indices: list[np.ndarray]) -> list[np.ndarray]:
-  """Pads with sentinel values so that each list entry has the same length."""
-  n = max(map(len, indices))
+def _pad_evenly(indices: Sequence[np.ndarray]) -> list[np.ndarray]:
+  """Right-pads 1D arrays with ``SENTINEL`` to match the longest entry."""
+  if not indices:
+    return []
+  max_len = max(len(arr) for arr in indices)
   return [
-      np.hstack([i, np.full(n - len(i), fill_value=SENTINEL)]) for i in indices
+      np.concatenate([
+          np.asarray(arr, dtype=np.int32),
+          np.full((max_len - len(arr),), SENTINEL, dtype=np.int32),
+      ])
+      for arr in indices
   ]
 
 
-def group_by_partitions(partitions: np.ndarray) -> np.ndarray:
-  """Returns array with each partition's indices.
-
-  Given a 1D array `partitions` where `partitions[i] == p` means that the `i`th
-  index is placed on the `p`th partition, computes a 2D array `indices` of shape
-  `(P, n)` where `P` is the total number of partitions and `n` is the maximum
-  number of entries in `partitions` which any single partition. If any
-  partition contains less than `n` indices, the remaining positions are filled
-  with sentinel values.
+def group_by_partitions(
+    partitions: ArrayLike, *, num_partitions: int | None = None
+) -> np.ndarray:
+  """Groups item indices by partition ID into a ``SENTINEL``-padded 2D array.
 
   Args:
-    partitions: A 1D array of partition indices, with each entry between `0` and
-      `P - 1` where `P` is the total number of partitions.
+    partitions: 1D non-empty integer array with entries in ``[0, P)``, where
+      ``partitions[i] == p`` assigns index ``i`` to partition ``p``.
+    num_partitions: Optional explicit partition count ``P >= 1 +
+      max(partitions)``. When provided, trailing empty partitions in ``[1 +
+      max(partitions), P)`` are included as all-``SENTINEL`` rows. If ``None``,
+      defaults to ``1 + max(partitions)``.
 
   Returns:
-    The 2D array `indices` where `indices[p]` contains all the `i`s such that
-    `partitions[i] == p`.
+    ``int32`` ``np.ndarray`` of shape ``(P, max_items_per_partition)`` where row
+    ``p`` holds the sorted indices assigned to partition ``p``, padded on the
+    right with ``SENTINEL``.
+
+  Raises:
+    ValueError: If ``partitions`` is not a non-empty 1D array of non-negative
+      integers or if ``num_partitions < 1 + max(partitions)``.
   """
-  assert partitions.ndim == 1, partitions.shape
-  num_partitions = 1 + partitions.max()
-  indices = [[] for _ in range(num_partitions)]
-  for idx, p in enumerate(partitions):
-    indices[p].append(idx)
-  # in case of uneven number of indices in each partition, we pad to the maximum
-  # number of indices among all the partitions.
-  indices = _pad_evenly(list(map(np.asarray, indices)))
-  # shape: (num_partitions, num_indices_per_partition)
-  return np.array(indices, dtype=np.int32)
+  part_arr = np.asarray(partitions)
+  if part_arr.ndim != 1 or part_arr.size == 0:
+    raise ValueError(
+        'partitions must be a non-empty 1D array; got shape'
+        f' {part_arr.shape!r}.'
+    )
+  if not np.issubdtype(part_arr.dtype, np.integer):
+    raise ValueError(
+        f'partitions must have integer dtype; got {part_arr.dtype}.'
+    )
+  min_part = int(part_arr.min())
+  if min_part < 0:
+    raise ValueError(
+        f'partitions entries must be non-negative; got minimum {min_part}.'
+    )
+  required = 1 + int(part_arr.max())
+  if num_partitions is None:
+    resolved_num = required
+  else:
+    if num_partitions < required:
+      raise ValueError(
+          f'num_partitions ({num_partitions}) must be at least'
+          f' 1 + max(partitions) = {required}.'
+      )
+    resolved_num = num_partitions
+  grouped: list[list[int]] = [[] for _ in range(resolved_num)]
+  for idx, part_id in enumerate(part_arr.tolist()):
+    grouped[part_id].append(idx)
+  padded = _pad_evenly([np.asarray(g, dtype=np.int32) for g in grouped])
+  return np.stack(padded, axis=0).astype(np.int32, copy=False)
 
 
-def get_local_elements(elements: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-  """Reindex elements from global node indices to partition-local node indices.
+def get_local_elements(
+    elements: ArrayLike,
+) -> tuple[np.ndarray, np.ndarray]:
+  """Renumbers partitioned elements from global to partition-local node IDs.
 
-  This function takes a partitioned list of indices which define 'elements',
-  which index into a globally unique set of nodes. It then renumbers the nodes
-  to partition-local indices, and returns both the renumbering mapping
-  and the renumbered list of elements.
-
-  The input array `elements` should have shape `(num_partitions,) + local_shape`
-  and the returned array `local_elements` has the same shape as `elements`. The
-  actual shape of the `elements` doesn't matter as long as it has a leading
-  dimension of size `num_partitions` (which is simply inferred from the input).
-
-  For example, suppose the elements are `[[2, 3], [3, 4]]` in the first
-  partition and `[[4, 5], [5, 2]]` in the second partition. We create the
-  mapping `2→0, 3→1, 4→2` for the first partition and `2→0, 4→1, 5→2` for the
-  second partition. Using this mapping the elements are renumbered as
-  `[[0, 1], [1, 2]]` and `[[1, 2], [2, 0]]` for the two partitions.
+  For each partition ``p``, collects the sorted distinct non-``SENTINEL`` node
+  indices appearing in ``elements[p]`` into ``node_indices[p]`` (padded across
+  partitions with ``SENTINEL``) and rewrites ``elements[p]`` to use the
+  corresponding ``0..K_p - 1`` local indices while preserving ``SENTINEL``
+  entries.
 
   Args:
-    elements: An array containing elements indexing into the global set of
-      nodes with leading dimension `num_partitions`.
+    elements: Integer array of shape ``(num_partitions, *local_shape)`` (rank at
+      least 2) containing global node indices and optional ``SENTINEL`` padding.
 
   Returns:
-    node_indices: An array representing the mapping from local to global node
-      indices, of shape `(num_partitions, num_nodes_per_partition)`; where
-      `num_nodes_per_partition` is the maximum number of nodes in any partition.
-    local_elements: The renumbered elements with the same shape as `elements`.
+    Tuple ``(node_indices, local_elements)`` of ``int32`` ``np.ndarray``s where
+    ``node_indices`` has shape ``(num_partitions, max_nodes_per_partition)`` and
+    ``local_elements`` has shape ``elements.shape``.
+
+  Raises:
+    ValueError: If ``elements`` has rank less than 2 or non-integer dtype.
   """
-  # First, we find the set of node indices occurring in each partition.
-  elements = list(elements)  # pyrefly: ignore[bad-assignment]
-  elements_flat = jax.tree.map(lambda x: x.flatten(), elements)
-  dedup_fn = lambda indices: np.unique(indices[indices != SENTINEL])
-  node_indices = _pad_evenly(jax.tree.map(dedup_fn, elements_flat))
+  elem_arr = np.asarray(elements)
+  if elem_arr.ndim < 2:
+    raise ValueError(
+        f'elements must have rank at least 2; got shape {elem_arr.shape!r}.'
+    )
+  if not np.issubdtype(elem_arr.dtype, np.integer):
+    raise ValueError(f'elements must have integer dtype; got {elem_arr.dtype}.')
+  elem_i32 = elem_arr.astype(np.int32, copy=False)
 
-  # Next, compute the local renumbering for each partition.
-  def _local_mapping(indices):
-    return {idx: pos for pos, idx in enumerate(indices) if idx != SENTINEL}
+  per_part_unique = [np.unique(part[part != SENTINEL]) for part in elem_i32]
+  node_indices_list = _pad_evenly(per_part_unique)
 
-  local_mappings = jax.tree.map(_local_mapping, node_indices)
+  local_elements_list: list[np.ndarray] = []
+  for part, uniq in zip(elem_i32, per_part_unique, strict=True):
+    if uniq.size == 0 or part.size == 0:
+      local_elements_list.append(np.full(part.shape, SENTINEL, dtype=np.int32))
+      continue
+    valid = part != SENTINEL
+    safe_part = np.where(valid, part, uniq[0])
+    positions = np.searchsorted(uniq, safe_part).astype(np.int32)
+    local_elements_list.append(np.where(valid, positions, np.int32(SENTINEL)))
 
-  # Finally, map the elements to use the local node index mappings.
-  def _local_elements(indices, local_mapping):
-    return np.vectorize(lambda i: local_mapping.get(i, SENTINEL))(indices)
-
-  local_elements = jax.tree.map(_local_elements, elements, local_mappings)
-  return np.stack(node_indices), np.stack(local_elements)
+  return np.stack(node_indices_list, axis=0), np.stack(
+      local_elements_list, axis=0
+  )
