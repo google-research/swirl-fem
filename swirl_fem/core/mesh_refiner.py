@@ -21,10 +21,9 @@ the mesh has the same order of refinement. The type of the resulting higher
 order nodal distribution is described by a supplied `Nodes1D` object.
 """
 
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 
 import numpy as np
-
 from swirl_fem.common import facet_util
 from swirl_fem.common.facet_util import FacetDimType
 from swirl_fem.core.interpolation import BarycentricInterpolator
@@ -109,10 +108,13 @@ class _MeshRefiner:
     # nodes of order 1, to the corresponding permutation of the facet nodes
     # of the refinement order.
     self._dim_to_orderings_mapping: MutableMapping[
-        int, MutableMapping[tuple[int, ...], list[int]]] = {}
-    for k in range(1, premesh.ndim):
-      self._dim_to_orderings_mapping[k] = facet_util.get_orderings_mapping(
-          ndim=k, num_points_1d=self.gridpoints_1d.num_points - 2)
+        int, Mapping[tuple[int, ...], np.ndarray]
+    ] = {}
+    if self.gridpoints_1d.is_continuous():
+      for k in range(1, premesh.ndim):
+        self._dim_to_orderings_mapping[k] = facet_util.get_orderings_mapping(
+            ndim=k, num_points_1d=self.gridpoints_1d.num_points - 2
+        )
 
   def _num_target_points(self):
     return self.gridpoints_1d.num_points
@@ -125,13 +127,16 @@ class _MeshRefiner:
     self._node_coords.extend(node_coords)
     return node_indices
 
-  def _facet_shape(self, facet_type: tuple[FacetDimType]):
+  def _facet_shape(self, facet_type: tuple[FacetDimType, ...]):
     return tuple([self._num_target_points() - 2] *
                  facet_type.count(FacetDimType.INNER))
 
-  def _add_facets(self, facet_type: tuple[FacetDimType],
-                  facets: np.ndarray,
-                  target_elements_nd: np.ndarray):
+  def _add_facets(
+      self,
+      facet_type: tuple[FacetDimType, ...],
+      facets: np.ndarray,
+      target_elements_nd: np.ndarray,
+  ):
     """Adds the specified facet to the target element."""
     slice_nd = facet_util.slice_from_facet_type(facet_type,
                                                 interior_nodes_only=True)
