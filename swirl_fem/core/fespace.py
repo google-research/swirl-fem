@@ -188,6 +188,7 @@ class ScalarNodalQFunctionGrad(NodalQFunction):
     super().__init__(fespace, value_shape=(), u_local=u_local)
 
   def _evaluate(self):
+    assert self.u_local is not None
     elem_grads = vmap(self.fespace.interpolator.interpolate_grad)(
         self.u_local)
     return jnp.einsum('mqi,mqji->mqj', elem_grads,
@@ -219,6 +220,7 @@ class VectorNodalQFunctionGrad(NodalQFunction):
                      u_local=u_local)
 
   def _evaluate(self):
+    assert self.u_local is not None
     elem_grads = vmap(vmap(self.fespace.interpolator.interpolate_grad),
                       in_axes=-1, out_axes=-1)(self.u_local)
     return jnp.einsum('mqik,mqji->mqjk', elem_grads,

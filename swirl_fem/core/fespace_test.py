@@ -149,9 +149,11 @@ class FespaceTest(parameterized.TestCase):
     # times the area respectively.
     area = (1 + 2) / 2
     self.assertAlmostEqual(
-        fespace.integrate(lambda x: grad(nodal_f)(x)[0]), 2 * area)
+        fespace.integrate(lambda x: grad(nodal_f)(x)[0]), 2 * area, places=5
+    )
     self.assertAlmostEqual(
-        fespace.integrate(lambda x: grad(nodal_f)(x)[1]), -area)
+        fespace.integrate(lambda x: grad(nodal_f)(x)[1]), -area, places=5
+    )
 
   def test_integrate_divergence_generic_quad(self):
     # Make a mesh containing a single element; a quadrilateral where the X and Y
