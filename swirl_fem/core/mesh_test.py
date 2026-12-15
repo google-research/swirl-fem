@@ -80,9 +80,11 @@ class MeshTest(parameterized.TestCase):
     np.testing.assert_allclose(expected, mesh.gather(nodal_values))
     np.testing.assert_allclose(node_coords[elements], mesh.element_coords())
 
-  def test_interpolate_gll_to_newton_cotes_periodic(self) -> None:
-    dtype = np.float64
-    base = unit_cube_mesh(4, ndim=2, periodic_dims=(0, 1))
+  @parameterized.parameters(np.float32, np.float64)
+  def test_interpolate_gll_to_newton_cotes_periodic(
+      self, dtype: type[np.floating]
+  ) -> None:
+    base = unit_cube_mesh(4, ndim=2, periodic_dims=(0, 1), dtype=dtype)
     gll_mesh = refine_premesh(
         base, Nodes1D.create(5, NodeType.GAUSS_LOBATTO_LEGENDRE)
     ).finalize()
