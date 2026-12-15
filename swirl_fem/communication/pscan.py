@@ -12,61 +12,115 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Parallel prefix scan (exclusive)."""
+"""Parallel exclusive prefix scan and all-reduce over a mapped device axis."""
 
+from collections.abc import Callable, Hashable, Mapping
+import dataclasses
 import numbers
-from typing import Any
+import types
+from typing import Any, Literal, TypeAlias, TypeVar, overload
 
 import jax
 from jax import lax
 import jax.numpy as jnp
+from jax.typing import ArrayLike
+from jax.typing import DTypeLike
 import numpy as np
-
+from swirl_fem.communication import vma
 from swirl_fem.communication.semi_traced_scalar import SemiTracedScalar
 
+AxisName: TypeAlias = Hashable
+BinaryOp: TypeAlias = Callable[[jax.Array, jax.Array], jax.Array]
+_T = TypeVar('_T')
 
-def _dtype_range(dtype: jnp.dtype):
-  """Returns tuple giving the minimum and maximum values of ``dtype``."""
-  if dtype == jnp.dtype(bool):
+
+@dataclasses.dataclass(frozen=True)
+class _ScheduleStep:
+  """One stage of the binary fan-in/fan-out communication schedule.
+
+  Attributes:
+    target: Global permutation array of length ``axis_size`` for ``pshuffle``.
+    is_base_lo: Per-shard boolean flag identifying the lower subgroup leader.
+    is_base_hi: Per-shard boolean flag identifying the upper subgroup leader.
+  """
+
+  target: np.ndarray
+  is_base_lo: ArrayLike
+  is_base_hi: ArrayLike
+
+
+def _dtype_range(dtype: DTypeLike) -> tuple[ArrayLike, ArrayLike]:
+  """Returns the ``(min, max)`` representable values of ``dtype``."""
+  resolved = jnp.dtype(dtype)
+  if resolved == jnp.dtype(bool):
     return (False, True)
+  if jnp.issubdtype(resolved, jnp.complexfloating):
+    raise ValueError(
+        'maximum/minimum scan and reduction do not support complex dtype'
+        f' {resolved}.'
+    )
+  if issubclass(resolved.type, numbers.Integral):
+    int_info = jnp.iinfo(resolved)
+    return (int_info.min, int_info.max)
+  float_info = jnp.finfo(resolved)
+  return (float_info.min, float_info.max)
 
-  if issubclass(dtype.type, numbers.Integral):
-    info = jnp.iinfo(dtype)
-  else:
-    info = jnp.finfo(dtype)
 
-  return (info.min, info.max)
+def _validate_op_dtypes(op: BinaryOp, leaves: list[jax.Array]) -> None:
+  """Validates that every leaf dtype in ``leaves`` is supported by ``op``."""
+  if op in (jnp.maximum, jnp.minimum):
+    for a in leaves:
+      if jnp.issubdtype(a.dtype, jnp.complexfloating):
+        raise ValueError(
+            f'{op.__name__} does not support complex dtype {a.dtype}.'
+        )
+  elif op in (jnp.bitwise_and, jnp.bitwise_or, jnp.bitwise_xor):
+    for a in leaves:
+      if a.dtype != jnp.bool_ and not jnp.issubdtype(a.dtype, jnp.integer):
+        raise ValueError(
+            f'{op.__name__} requires bool or integer dtype; got {a.dtype}.'
+        )
 
 
-# Mapping to monoid unit (given dtype) of supported ops
-unit_table = {
-    jnp.add: lambda t: jnp.zeros((), dtype=t),
-    jnp.multiply: lambda t: jnp.ones((), dtype=t),
-    jnp.maximum: lambda t: _dtype_range(t)[0],
-    jnp.minimum: lambda t: _dtype_range(t)[1],
-    jnp.bitwise_and: lambda t: ~jnp.zeros((), dtype=t),
-    jnp.bitwise_or: lambda t: jnp.zeros((), dtype=t),
-    jnp.bitwise_xor: lambda t: jnp.zeros((), dtype=t),
-}
+_UNIT_TABLE: Mapping[BinaryOp, Callable[[DTypeLike], ArrayLike]] = (
+    types.MappingProxyType({
+        jnp.add: lambda t: jnp.zeros((), dtype=t),
+        jnp.multiply: lambda t: jnp.ones((), dtype=t),
+        jnp.maximum: lambda t: _dtype_range(t)[0],
+        jnp.minimum: lambda t: _dtype_range(t)[1],
+        jnp.bitwise_and: lambda t: ~jnp.zeros((), dtype=t),
+        jnp.bitwise_or: lambda t: jnp.zeros((), dtype=t),
+        jnp.bitwise_xor: lambda t: jnp.zeros((), dtype=t),
+    })
+)
+
+# Backwards-compatible immutable alias mapping supported monoid ops to units.
+unit_table: Mapping[BinaryOp, Callable[[DTypeLike], ArrayLike]] = _UNIT_TABLE
+
+
+def _apply_list_op(
+    op: BinaryOp, xs: list[jax.Array], ys: list[jax.Array]
+) -> list[jax.Array]:
+  """Applies ``op`` elementwise across two equal-length lists of arrays."""
+  return [op(a, b) for a, b in zip(xs, ys, strict=True)]
 
 
 def _fanin_fanout_flat(
     x: list[jax.Array],
-    op: Any,
-    axis_name: Any,
+    op: BinaryOp,
+    axis_name: AxisName,
     prefix_scan: bool,
     reduction: bool,
 ) -> list[jax.Array] | tuple[list[jax.Array], list[jax.Array]]:
-  """Implementation of fan-in/fan-out prefix scan and all-reduce.
+  r"""Implements binary fan-in/fan-out exclusive prefix scan and all-reduce.
 
-  Computes the parallel prefix scan and/or all-reduce of the arrays ``x`` using
-  the given ``op`` along the mapped axis ``axis_name``, using a binary fan-in/
-  fan-out strategy.
+  Computes the parallel exclusive prefix scan and/or all-reduce of the arrays
+  ``x`` using ``op`` along the mapped axis ``axis_name`` via a balanced binary
+  fan-in/fan-out tree.
 
-  The devices are organized into a binary tree by recursively subdividing the
-  axis in half, always taking the lower half to be larger when the size is odd.
-  For example, when the axis size is 6, we get the following tree, labeled by
-  the size of the group of devices (more precisely, axis indices) at each node:
+  Devices are organized into a binary tree by recursively subdividing the axis
+  in half, assigning the extra element to the lower half whenever a group has
+  odd size. For axis size 6, labeling each node by group size yields::
 
          ╭───6───╮
          │       │
@@ -74,8 +128,8 @@ def _fanin_fanout_flat(
        2   1   2   1
       1^1     1^1
 
-  Within each group, we call the lowest index the "base". The communication tree
-  arises by labeling each node in the tree with the "base" index of the group:
+  Labeling each node with its lowest ("base") axis index produces the
+  communication tree::
 
          ╭───0───╮
          │       │
@@ -83,92 +137,58 @@ def _fanin_fanout_flat(
        0   2   3   5
       0^1     3^4
 
-  Note the leaves are the range of axis indices, in order from left to right,
-  while each parent inherits the index of the left child. Neighboring children
-  in the tree exchange data in stages, first going up the tree (fan-in), then
-  going down (fan-out).
+  Sibling base nodes exchange data going up the tree (fan-in) and propagate
+  prefixes and reductions going down the tree (fan-out)::
 
-      0↔1     3↔4
-       0 ↔ 2   3 ↔ 5
-         0   ↔   3
-       0 → 2   3 → 5
-      0→1     3→4
+      0<->1     3<->4
+       0 <-> 2   3 <-> 5
+         0   <->   3
+       0 -> 2   3 -> 5
+      0->1     3->4
 
-  Each device keeps track of two pieces of data, one that will become the
-  prefix scan, and the other that will become the all-reduction. These are the
-  variables `scan` and `red` in the code. `red` is initialized to the input `x`
-  while `scan` is initialized to the unit of the monoid (e.g., 0 for summation).
-  During the fan-in stage, the left child ("base low" index) merges the right
-  child's ("base high" index) `red` into its own, while the right child assigns
-  the left child's `red` as its own `scan`:
+  Each device maintains ``red`` (initialized to ``x``) and, if ``prefix_scan``
+  is true, ``scan`` (initialized to the monoid identity). During fan-in, the
+  left child updates ``red_low <- op(red_low, red_high)`` while the right child
+  sets ``scan_high <- red_low`` (and in the root stage also
+  ``red_high <- op(red_low, red_high)``). During fan-out, right children update
+  ``scan_high <- op(scan_low, scan_high)`` and ``red_high <- red_low``.
 
-     scan_high ← red_low
-     red_low ← op(red_low, red_high)
-
-  At the end of each stage of the fan-in, the parent node's `red` is equal to
-  the reduction of all of its leaves, and the right child's `scan` is equal to
-  the reduction of all of the left child's leaves. In the last stage of fan-in,
-  the sole right child also merges the left child's `red` into their own:
-
-     red_high ← op(red_low, red_high)
-
-  During fan-out, the left child does nothing: its `scan` and `red` are already
-  the correct final prefix scan and all-reduction. The right child's `scan` is
-  equal to the reduction of the left child's leaves, so it merges the left
-  child's `scan` to obtain the final correct prefix scan, while simply taking
-  the all-reduction from the left child:
-
-     scan_high ← op(scan_low, scan_high)
-     red_high ← red_low
-
-  Below we show how the pair (`scan`, `red`) is updated during fan-in and
-  fan-out for our running example for the case of summation (`op == jnp.add`).
-  The input data here is a, b, c, d, e, f on devices 0 through 5, and
-  s = a + b + c + d + e + f designates the sum (the all-reduce).
-
-     0           1           2           3           4           5
-     (0, a)      (0, b)      (0, c)      (0, d)      (0, e)      (0, f)
-
-     0 ◀───────▶ 1           2           3 ◀───────▶ 4           5
-     (0, a+b)    (a, b)      (0, c)      (0, d+e)    (d, e)      (0, f)
-
-     0 ◀───────────────────▶ 2           3 ◀───────────────────▶ 5
-     (0, a+b+c)  (a, b)      (a+b, c)    (0, d+e+f)  (d, e)      (d+e, f)
-
-     0 ◀───────────────────────────────▶ 3           4           5
-     (0, s)      (a, b)      (a+b, c)    (a+b+c, s)  (d, e)      (d+e, f)
-
-     0 ────────────────────▶ 2           3 ────────────────────▶ 5
-     (0, s)      (a, b)      (a+b, s)    (a+b+c, s)  (d, e)      (a+b+c+d+e, s)
-
-     0 ────────▶ 1           2           3 ────────▶ 4           5
-     (0, s)      (a, s)      (a+b, s)    (a+b+c, s)  (a+b+c+d, s)(a+b+c+d+e, s)
+  Compatible with ``jax.shard_map(..., check_vma=True)`` by aligning ``scan``
+  and ``red`` to varying manual-axis types whenever at least one communication
+  stage executes.
 
   Args:
-    x: list of arrays with a mapped axis named ``axis_name``.
-    op: the operation from `jax.numpy`, e.g., `jax.numpy.add`.
-      May also be `multiply`, `maximum`, `minimum`, `bitwise_and`,
-      `bitwise_xor`, or `bitwise_or`.
-    axis_name: hashable Python object used to name a mapped axis.
-    prefix_scan: whether to return the parallel exclusive prefix scan.
-    reduction: whether to return the all-reduce.
+    x: Flat list of per-partition ``jax.Array`` leaves inside a mapped context
+      for ``axis_name``.
+    op: Supported associative binary operation from ``unit_table``.
+    axis_name: Hashable name of the active mapped axis.
+    prefix_scan: Whether to compute the exclusive prefix scan.
+    reduction: Whether to compute the all-reduce.
 
   Returns:
-    List(s) of array(s) with the same shape as those in ``x`` representing the
-    result of an exclusive prefix scan and/or all-reduce using the operation
-    ``op`` along the axis ``axis_name``.
+    The exclusive prefix-scan list if ``prefix_scan and not reduction``, the
+    all-reduce list if ``reduction and not prefix_scan``, or ``(scan, red)`` if
+    both are true.
+
+  Raises:
+    ValueError: If neither ``prefix_scan`` nor ``reduction`` is true, or if
+      ``op`` is not a supported operation in ``unit_table``.
   """
+  if not (prefix_scan or reduction):
+    raise ValueError('At least one of prefix_scan or reduction must be True.')
+  unit_fn = _UNIT_TABLE.get(op)
+  if unit_fn is None:
+    raise ValueError(
+        f'Unsupported operation {op!r}; supported operations are'
+        f' {list(_UNIT_TABLE)!r}.'
+    )
 
-  assert prefix_scan or reduction
-
-  idx = SemiTracedScalar.axis_index(axis_name=axis_name)
-  n = SemiTracedScalar.axis_size(axis_name=axis_name)
+  idx, n = SemiTracedScalar.index_and_size(axis_name=axis_name)
   base_lo = SemiTracedScalar.constant(0, axis_name=axis_name)
-  schedule = []
+  schedule: list[_ScheduleStep] = []
 
-  # Prepare the fan-in / fan-out schedule
   while np.max(n.global_) > 1:
-    # we are in the group of indices [base_lo, base_lo + n)
+    # Current group covers axis indices [base_lo, base_lo + n).
     n_lo = (n + 1) // 2
     base_hi = base_lo + n_lo
     is_lo = idx < base_hi
@@ -176,57 +196,107 @@ def _fanin_fanout_flat(
     is_base_hi = (n > 1) & (idx == base_hi)
     target = SemiTracedScalar.where(is_base_lo, base_hi, idx)
     target = SemiTracedScalar.where(is_base_hi, base_lo, target)
-    schedule.append({'target': target.global_,
-                     'is_base_lo': is_base_lo.local,
-                     'is_base_hi': is_base_hi.local})
+    schedule.append(
+        _ScheduleStep(
+            target=target.global_,
+            is_base_lo=is_base_lo.local,
+            is_base_hi=is_base_hi.local,
+        )
+    )
     n = SemiTracedScalar.where(is_lo, n_lo, n - n_lo)
     base_lo = SemiTracedScalar.where(is_lo, base_lo, base_hi)
 
-  list_op = lambda x, y: [op(a, b) for a, b in zip(x, y)]
-
-  red = x
+  red = [jnp.asarray(a) for a in x]
+  _validate_op_dtypes(op, red)
+  if schedule:
+    # Align initial loop state VMA with `pshuffle` outputs while preserving any
+    # additional manual axes on multi-axis meshes and `jax.auto_pcast(False)`.
+    red = [vma.ensure_varying(a, (axis_name,)) for a in red]
+  scan: list[jax.Array] = []
   if prefix_scan:
-    scan = [jnp.full_like(a, fill_value=unit_table[op](a.dtype)) for a in x]
+    scan = [
+        vma.ensure_matching_vma(
+            jnp.full(a.shape, fill_value=unit_fn(a.dtype), dtype=a.dtype), a
+        )
+        for a in red
+    ]
 
-  y = None
-  for s in reversed(schedule):  # Fan-in
-    y = lax.pshuffle(red, axis_name=axis_name, perm=s['target'])
-    red = lax.cond(s['is_base_lo'],
-                   lambda: list_op(red, y),  # pylint: disable=cell-var-from-loop
-                   lambda: red)
+  partner_red = red
+  for step in reversed(schedule):
+    partner_red = lax.pshuffle(red, axis_name=axis_name, perm=step.target)
+    red = lax.cond(
+        step.is_base_lo,
+        lambda pair: _apply_list_op(op, pair[0], pair[1]),
+        lambda pair: pair[0],
+        (red, partner_red),
+    )
     if prefix_scan:
-      scan = lax.cond(s['is_base_hi'],
-                      lambda: y,
-                      lambda: scan)
+      scan = lax.cond(
+          step.is_base_hi,
+          lambda pair: pair[1],
+          lambda pair: pair[0],
+          (scan, partner_red),
+      )
 
   if reduction and schedule:
-    red = lax.cond(schedule[0]['is_base_hi'],
-                   lambda: list_op(y, red),
-                   lambda: red)
+    red = lax.cond(
+        schedule[0].is_base_hi,
+        lambda pair: _apply_list_op(op, pair[0], pair[1]),
+        lambda pair: pair[1],
+        (partner_red, red),
+    )
 
   if prefix_scan and reduction:
-    data = (scan, red)  # pyrefly: ignore[unbound-name]
-    merge = lambda x, y: (list_op(y[0], x[0]), y[1])
-  elif prefix_scan:
-    data = scan  # pyrefly: ignore[unbound-name]
-    merge = lambda x, y: list_op(y, x)  # pylint: disable=arguments-out-of-order
-  else:
-    data = red
-    merge = lambda x, y: y
+    state_both = (scan, red)
+    for step in schedule[1:]:
+      partner_both = lax.pshuffle(
+          state_both, axis_name=axis_name, perm=step.target
+      )
+      state_both = lax.cond(
+          step.is_base_hi,
+          lambda pair: (_apply_list_op(op, pair[1][0], pair[0][0]), pair[1][1]),
+          lambda pair: pair[0],
+          (state_both, partner_both),
+      )
+    return state_both
 
-  for s in schedule[1:]:  # Fan-out
-    y = lax.pshuffle(data, axis_name=axis_name, perm=s['target'])
-    data = lax.cond(s['is_base_hi'],
-                    lambda: merge(data, y),  # pylint: disable=cell-var-from-loop
-                    lambda: data)
+  if prefix_scan:
+    state_scan = scan
+    for step in schedule[1:]:
+      partner_scan = lax.pshuffle(
+          state_scan, axis_name=axis_name, perm=step.target
+      )
+      state_scan = lax.cond(
+          step.is_base_hi,
+          lambda pair: _apply_list_op(op, pair[1], pair[0]),
+          lambda pair: pair[0],
+          (state_scan, partner_scan),
+      )
+    return state_scan
 
-  return data
+  state_red = red
+  for step in schedule[1:]:
+    partner_state = lax.pshuffle(
+        state_red, axis_name=axis_name, perm=step.target
+    )
+    state_red = lax.cond(
+        step.is_base_hi,
+        lambda pair: pair[1],
+        lambda pair: pair[0],
+        (state_red, partner_state),
+    )
+  return state_red
 
 
-def _fanin_fanout(x, op, axis_name, prefix_scan: bool, reduction: bool):
-  """pytree version of `_fanin_fanout_flat`."""
-  x_flat, tree_def = jax.tree_util.tree_flatten(x)
-  unflatten = lambda l: jax.tree_util.tree_unflatten(tree_def, l)
+def _fanin_fanout(
+    x: _T,
+    op: BinaryOp,
+    axis_name: AxisName,
+    prefix_scan: bool,
+    reduction: bool,
+) -> Any:
+  """PyTree wrapper around ``_fanin_fanout_flat``."""
+  x_flat, tree_def = jax.tree.flatten(x)
   outs_flat = _fanin_fanout_flat(
       x_flat,
       op=op,
@@ -235,62 +305,112 @@ def _fanin_fanout(x, op, axis_name, prefix_scan: bool, reduction: bool):
       reduction=reduction,
   )
   if prefix_scan and reduction:
-    return unflatten(outs_flat[0]), unflatten(outs_flat[1])
-  else:
-    return unflatten(outs_flat)
+    assert isinstance(outs_flat, tuple)
+    scan_flat, red_flat = outs_flat
+    return (
+        jax.tree.unflatten(tree_def, scan_flat),
+        jax.tree.unflatten(tree_def, red_flat),
+    )
+  assert isinstance(outs_flat, list)
+  return jax.tree.unflatten(tree_def, outs_flat)
 
 
-def pscan(x, op, axis_name, reduction: bool = False):
-  """Compute a prefix scan on ``x`` over the mapped axis ``axis_name``.
+@overload
+def pscan(
+    x: _T,
+    op: BinaryOp,
+    axis_name: AxisName,
+    reduction: Literal[False] = False,
+) -> _T:
+  ...
 
-  If ``x`` is a pytree then the result is equivalent to mapping this function to
-  each leaf in the tree.
+
+@overload
+def pscan(
+    x: _T,
+    op: BinaryOp,
+    axis_name: AxisName,
+    reduction: Literal[True],
+) -> tuple[_T, _T]:
+  ...
+
+
+@overload
+def pscan(
+    x: _T,
+    op: BinaryOp,
+    axis_name: AxisName,
+    reduction: bool,
+) -> _T | tuple[_T, _T]:
+  ...
+
+
+def pscan(
+    x: _T,
+    op: BinaryOp,
+    axis_name: AxisName,
+    reduction: bool = False,
+) -> _T | tuple[_T, _T]:
+  """Computes a parallel exclusive prefix scan over mapped axis ``axis_name``.
+
+  Maps across all leaves when ``x`` is a PyTree, batching communication across
+  leaves at each tree stage. Compatible with ``jax.shard_map`` with
+  ``check_vma=True``.
 
   Args:
-    x: array(s) with a mapped axis named ``axis_name``.
-    op: the operation from `jax.numpy`, e.g., `jax.numpy.add`.
-      May also be `multiply`, `maximum`, `minimum`, `bitwise_and`,
-      `bitwise_xor`, or `bitwise_or`.
-    axis_name: hashable Python object used to name a mapped axis.
-    reduction: if True, additionally return the all-reduce on ``x`` with the
-      same operation.
+    x: Array or PyTree of arrays inside a mapped context for ``axis_name``.
+    op: Associative monoid operation from ``jax.numpy``: one of ``add``,
+      ``multiply``, ``maximum``, ``minimum``, ``bitwise_and``, ``bitwise_or``,
+      or ``bitwise_xor``.
+    axis_name: Hashable name of the active mapped axis.
+    reduction: If ``True``, also returns the all-reduce across ``axis_name``
+      computed in the same fan-in/fan-out pass.
 
   Returns:
-    Array(s) with the same shape as ``x`` representing the result of an
-    exclusive prefix scan using the operation ``op`` along the axis
-    ``axis_name``.
+    A PyTree matching ``x`` holding the exclusive prefix scan along
+    ``axis_name``, or a tuple ``(exclusive_scan, all_reduce)`` when
+    ``reduction`` is ``True``.
 
-    If reduction is True, returns the all-reduce as well.
+  Raises:
+    ValueError: If ``op`` is not in ``unit_table``.
   """
   return _fanin_fanout(
       x, op=op, axis_name=axis_name, prefix_scan=True, reduction=reduction
   )
 
 
-def preduce(x, op, axis_name):
-  """Compute an all-reduce on ``x`` over the mapped axis ``axis_name``.
+def preduce(x: _T, op: BinaryOp, axis_name: AxisName) -> _T:
+  """Computes an all-reduce over mapped axis ``axis_name``.
 
-  If ``x`` is a pytree then the result is equivalent to mapping this function to
-  each leaf in the tree.
+  Dispatches ``jnp.add``, ``jnp.maximum``, and ``jnp.minimum`` directly to
+  ``lax.psum``, ``lax.pmax``, and ``lax.pmin`` (which yield axis-invariant VMA
+  suitable for ``PartitionSpec()`` outputs under ``check_vma=True``), and falls
+  back to the binary fan-in/fan-out tree for ``jnp.multiply``,
+  ``jnp.bitwise_and``, ``jnp.bitwise_or``, and ``jnp.bitwise_xor`` (which return
+  identical values per shard with varying VMA).
 
   Args:
-    x: array(s) with a mapped axis named ``axis_name``.
-    op: the operation from `jax.numpy`, e.g., `jax.numpy.add`.
-      May also be `multiply`, `maximum`, `minimum`, `bitwise_and`,
-      `bitwise_xor`, or `bitwise_or`.
-    axis_name: hashable Python object used to name a mapped axis.
+    x: Array or PyTree of arrays inside a mapped context for ``axis_name``.
+    op: Associative monoid operation from ``jax.numpy``: one of ``add``,
+      ``multiply``, ``maximum``, ``minimum``, ``bitwise_and``, ``bitwise_or``,
+      or ``bitwise_xor``.
+    axis_name: Hashable name of the active mapped axis.
 
   Returns:
-    Array(s) with the same shape as ``x`` representing the result of an
-    all-reduce using the operation ``op`` along the axis ``axis_name``.
+    A PyTree matching ``x`` holding the all-reduce of each leaf along
+    ``axis_name``.
+
+  Raises:
+    ValueError: If ``op`` is not in ``unit_table``.
   """
-  if op == jnp.add:
+  if op is jnp.add:
     return lax.psum(x, axis_name=axis_name)
-  elif op == jnp.maximum:
+  if op is jnp.maximum:
+    _validate_op_dtypes(op, [jnp.asarray(a) for a in jax.tree.leaves(x)])
     return lax.pmax(x, axis_name=axis_name)
-  elif op == jnp.minimum:
+  if op is jnp.minimum:
+    _validate_op_dtypes(op, [jnp.asarray(a) for a in jax.tree.leaves(x)])
     return lax.pmin(x, axis_name=axis_name)
-  else:
-    return _fanin_fanout(
-        x, op=op, axis_name=axis_name, prefix_scan=False, reduction=True
-    )
+  return _fanin_fanout(
+      x, op=op, axis_name=axis_name, prefix_scan=False, reduction=True
+  )
