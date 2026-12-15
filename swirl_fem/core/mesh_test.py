@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 from swirl_fem.common.premesh_commons import unit_cube_mesh
 from swirl_fem.communication import set_test_device_count
+from swirl_fem.communication import vma
 from swirl_fem.communication.jit_distributed import make_mesh
 from swirl_fem.core.interpolation import Nodes1D
 from swirl_fem.core.interpolation import NodeType
@@ -259,6 +260,78 @@ class MeshTest(parameterized.TestCase):
     with self.assertRaisesRegex(ValueError, 'axis_name=None'):
       bad_rank3.interpolate(jnp.ones((1, 4)), source_mesh=bad_rank3)
 
+  @parameterized.named_parameters(
+      ('auto', jax.sharding.AxisType.Auto),
+      ('explicit', jax.sharding.AxisType.Explicit),
+  )
+  def test_device_mesh_inference_and_sharded_interpolate_no_auto_pcast(
+      self, axis_type: jax.sharding.AxisType
+  ) -> None:
+    self.assertGreaterEqual(jax.device_count(), _NUM_DEVICES)
+    jax_mesh = make_mesh((_NUM_DEVICES,), ('x',), axis_types=(axis_type,))
+    base = unit_cube_mesh(
+        4,
+        ndim=2,
+        periodic_dims=(0, 1),
+        partitions=np.array([[0, 1], [2, 3]], dtype=np.int32),
+    )
+    src_full = refine_premesh(
+        base, Nodes1D.create(4, NodeType.GAUSS_LOBATTO_LEGENDRE)
+    ).finalize(axis_name='x', jax_mesh=jax_mesh)
+    dst_full = refine_premesh(
+        base, Nodes1D.create(3, NodeType.NEWTON_COTES)
+    ).finalize(axis_name='x', jax_mesh=jax_mesh)
+
+    # Construct partitioned Mesh via Mesh.create without passing `jax_mesh=`.
+    src = Mesh.create(
+        node_coords=src_full.node_coords,
+        elements=src_full.elements,
+        node_indices=src_full.node_indices,
+        gridpoints_1d=src_full.gridpoints_1d,
+        exchange_gather_indices=src_full.exchange_gather_indices,
+        exchange_unique_indices=src_full.exchange_unique_indices,
+        axis_name='x',
+    )
+    dst = Mesh.create(
+        node_coords=dst_full.node_coords,
+        elements=dst_full.elements,
+        node_indices=dst_full.node_indices,
+        gridpoints_1d=dst_full.gridpoints_1d,
+        exchange_gather_indices=dst_full.exchange_gather_indices,
+        exchange_unique_indices=dst_full.exchange_unique_indices,
+        axis_name='x',
+    )
+    self.assertIsNone(src.jax_mesh)
+    self.assertEqual(src.device_mesh, jax_mesh)
+    self.assertEqual(src.num_partitions, _NUM_DEVICES)
+    self.assertIsNotNone(src.sharding)
+
+    u_src = src.jit(
+        lambda m: jnp.sin(
+            vma.ensure_matching_vma(
+                jnp.asarray(2.0 * np.pi, dtype=m.node_coords.dtype),
+                m.node_coords,
+            )
+            * m.node_coords[:, 0]
+        )
+    )(src)
+    with set_test_device_count.disable_auto_pcast():
+      u_dst = dst.interpolate(u_src, source_mesh=src)
+      # Also works (including `shard`) when traced inside an outer `jax.jit`.
+      with jax.set_mesh(jax_mesh):
+        mult, rep_two = jax.jit(
+            lambda m: (
+                m.shard(m.nodal_multiplicity()),
+                m.shard(jnp.int32(2), replicated=True),
+            )
+        )(dst)
+    expected = np.sin(2.0 * np.pi * np.asarray(dst.node_coords)[..., 0])
+    np.testing.assert_allclose(np.asarray(u_dst), expected, atol=5e-3)
+    self.assertTrue(bool(np.all(np.asarray(mult) >= 1)))
+    self.assertEqual(int(np.asarray(rep_two)), 2)
+    # Partitioned Mesh.exchange rejects non-2D inputs cleanly.
+    with self.assertRaisesRegex(ValueError, 'Expected 2D u'):
+      dst.exchange(jnp.ones((dst.num_nodes,), dtype=jnp.float32))
 
 if __name__ == '__main__':
   jax.config.update('jax_enable_x64', True)
